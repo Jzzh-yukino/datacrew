@@ -165,9 +165,12 @@ def render_svg(chart_type: str, data: list, title: str = "") -> str:
     return _pie_svg(title, points)
 
 
-async def generate_chart(chart_type: str, data: list, title: str = "") -> dict:
+async def generate_chart(
+    chart_type: str, data: list, title: str = "", *, owner: str | None = None,
+) -> dict:
     """生成图表并落对象存储，返回 {"ok", "url", "key", "points"} / 错误结构。"""
     import time
+    from uuid import uuid4
 
     from app.infra.storage import get_storage
 
@@ -177,7 +180,9 @@ async def generate_chart(chart_type: str, data: list, title: str = "") -> dict:
     except ChartError as e:
         log.warning("chart.rejected", extra={"context": {"reason": str(e)}})
         return {"ok": False, "error": str(e), "error_type": "bad_request"}
-    key = f"charts/{int(time.time() * 1000)}-{chart_type}.svg"
+    chart_id = uuid4()
+    folder = f"private-charts/{owner}" if owner else "charts"
+    key = f"{folder}/{chart_id}.svg"
     try:
         url = get_storage().put(key, svg.encode("utf-8"), "image/svg+xml")
     except Exception as e:  # 存储故障不该炸掉整条问数链路
@@ -189,7 +194,7 @@ async def generate_chart(chart_type: str, data: list, title: str = "") -> dict:
     )
     return {
         "ok": True,
-        "url": url,
+        "url": f"/charts/{chart_id}" if owner else url,
         "key": key,
         "points": len(data),
         "format": "svg",

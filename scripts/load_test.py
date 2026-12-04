@@ -30,9 +30,6 @@ from app.core.winloop import ensure_selector_loop  # noqa: E402
 
 ensure_selector_loop()
 
-# 限流是产品特性（每 key 20 次/分钟），压测容量时用多 key 轮询把桶的容量放大，
-# 否则测到的是限流器不是流水线。key 白名单见 .env 的 API_KEYS。
-KEYS = [f"dev-key-{i:03d}" for i in range(1, 21)]
 QUESTIONS = [
     "上个月有多少下单用户",
     "各渠道的订单量分别是多少",
@@ -47,7 +44,7 @@ async def _one(client: httpx.AsyncClient, q: str, key: str, results: list) -> No
     rec = {"latency_ms": 0.0, "ok": False, "kind": ""}
     # session_id 每请求唯一：复用同一 session 会让 checkpointer 命中"已澄清/
     # 已失败"的旧状态，测出来的是状态机记忆而不是流水线吞吐（D7 修复）。
-    # 多 key 轮询同样原因：每 key 限流 20 次/分钟，固定 key 测的是限流器。
+    # 若要测并发容量，可使用不同测试服务账号的 Key 分散限流。
     session_id = f"load-{uuid.uuid4().hex[:12]}"
     try:
         async with client.stream(
@@ -81,7 +78,12 @@ async def main() -> None:
     parser.add_argument("--url", default="http://127.0.0.1:8000")
     parser.add_argument("--concurrency", type=int, default=20)
     parser.add_argument("--total", type=int, default=100)
+    parser.add_argument("--key-file", type=Path, help="每行一个已绑定的测试服务账号 Key")
     args = parser.parse_args()
+    keys = (args.key_file.read_text(encoding="utf-8").split() if args.key_file
+            else ["dev-key-001"])
+    if not keys:
+        parser.error("Key 文件至少需要包含一个已绑定的 API Key")
 
     results: list[dict] = []
     sem = asyncio.Semaphore(args.concurrency)
@@ -89,7 +91,7 @@ async def main() -> None:
 
     async def guarded(i: int) -> None:
         async with sem:
-            await _one(client, QUESTIONS[i % len(QUESTIONS)], KEYS[i % len(KEYS)], results)
+            await _one(client, QUESTIONS[i % len(QUESTIONS)], keys[i % len(keys)], results)
 
     async with httpx.AsyncClient(base_url=args.url) as client:
         await asyncio.gather(*(guarded(i) for i in range(args.total)))
@@ -99,7 +101,7 @@ async def main() -> None:
     ok = [r for r in results if r["ok"]]
     transport_fail = [r for r in results if r["kind"].startswith("transport")]
     business_fail = [r for r in results if r["kind"] == "business_error"]
-    # 429（令牌桶）与 401（key 白名单）是**产品行为**，既不是传输层故障也不是
+    # 429（令牌桶）与 401（服务账号鉴权）是**产品行为**，既不是传输层故障也不是
     # 业务层错误，但必须计入错误率——早期版把它们漏在统计外，600 请求实际只有
     # 13% 成功却打印"业务层失败 0"，压测数字会骗人（DC-8 实测抓到）。
     http_fail = [r for r in results if r["kind"].startswith("http_")]

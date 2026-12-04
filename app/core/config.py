@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -65,8 +65,10 @@ class Settings(BaseSettings):
     llm_mode: str = "mock"
 
     # ---- 安全 ----
-    api_keys: str = "dev-key-001"           # 逗号分隔的 API Key 白名单
-    rate_limit_per_min: int = 20            # 每 key 每分钟请求数（token bucket）
+    dev_demo_api_key_enabled: bool = False
+    auth_jwt_secret: SecretStr = SecretStr("")
+    tenant_reader_dsns: dict[str, SecretStr] = Field(default_factory=dict)
+    rate_limit_per_min: int = 20            # 每身份每分钟请求数（token bucket）
     sql_row_limit: int = 1000               # SQL 结果行数硬上限
     sql_timeout_ms: int = 3000              # 语句超时
 
@@ -83,11 +85,6 @@ class Settings(BaseSettings):
     langfuse_public_key: str = ""
     langfuse_secret_key: str = ""
     langfuse_host: str = "https://cloud.langfuse.com"
-
-    @property
-    def api_key_set(self) -> set[str]:
-        """API Key 白名单集合。"""
-        return {k.strip() for k in self.api_keys.split(",") if k.strip()}
 
     @property
     def langfuse_enabled(self) -> bool:

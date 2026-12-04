@@ -4,9 +4,9 @@
 // 失败可重试（换 key 后点"重试"即可，不用整轮重问）；卸载/换图时 revoke，不漏 blob。
 import { onUnmounted, ref, watch } from 'vue'
 import Spinner from './base/Spinner.vue'
-import { fetchFileObjectUrl } from '@/services/api'
+import { fetchFileObjectUrl, type Credential } from '@/services/api'
 
-const props = defineProps<{ url: string | null | undefined; apiKey: string }>()
+const props = defineProps<{ url: string | null | undefined; apiKey: Credential }>()
 const objectUrl = ref('')
 const failed = ref(false)
 const loading = ref(false)
@@ -36,7 +36,7 @@ onUnmounted(() => { if (objectUrl.value) URL.revokeObjectURL(objectUrl.value) })
       <img :src="objectUrl" alt="查询结果图表" />
     </div>
     <div v-else-if="failed" class="chart-msg">
-      <p class="err">⚠ 图表加载失败：检查 API Key 或 storage 目录</p>
+      <p class="err">图表加载失败，请核对当前登录状态</p>
       <button class="btn btn-ghost btn-sm" @click="load">重试</button>
     </div>
     <div v-else class="chart-msg"><Spinner :size="16" /> 图表加载中…</div>

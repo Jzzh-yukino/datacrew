@@ -103,6 +103,7 @@ async def execute_sql(sql: str, *, approved: bool = False) -> dict:
         "rows": result_rows,
         "row_count": len(rows),
         "truncated": truncated,
+        "row_limit_reached": len(result_rows) >= s.sql_row_limit,
         "latency_ms": latency_ms,
         "sql": validated.sql,
     }

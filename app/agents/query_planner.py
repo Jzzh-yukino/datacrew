@@ -17,10 +17,15 @@ from typing import Any
 
 from sqlglot import exp, select
 
+from app.agents.state import CityOrderCountFocus
 from app.tools.schema_registry import order_count_metric_spec
 
 _TOP_N = re.compile(r"(?:top|前)\s*(\d+)", re.IGNORECASE)
 _MONTH_PREFIX = re.compile(r"(?P<year>[0-9]{4})\s*年\s*(?P<month>[0-9]{1,2})\s*月\s*")
+_CITY_FOLLOWUP = re.compile(
+    r"(?:(?:那)?(?P<city>[\u3400-\u9fff]{2,12})呢"
+    r"|现在看上个月的(?P<relative_city>[\u3400-\u9fff]{2,12}))"
+)
 PREVIOUS_MONTH_PREFIX = "上个月"
 
 
@@ -30,6 +35,13 @@ class CityOrderCountPlan:
     metric_version: int
     month_range: tuple[date, date] | None = None
     group_by_channel: bool = False
+
+    def focus(self) -> CityOrderCountFocus:
+        return {
+            "city": self.city,
+            "month_start": self.month_range[0].isoformat() if self.month_range else None,
+            "group_by_channel": self.group_by_channel,
+        }
 
     def compile_sql(self) -> str:
         city_filter = exp.EQ(
@@ -54,6 +66,27 @@ class CityOrderCountPlan:
         if dimensions:
             query = query.group_by(*dimensions).order_by(*dimensions, dialect="postgres")
         return query.sql(dialect="postgres")
+
+
+def city_followup_target(question: str) -> tuple[str, bool] | None:
+    """识别只替换城市的问法，以及显式重新计算上个月的问法。"""
+    match = _CITY_FOLLOWUP.fullmatch(question.strip().rstrip("？?。").rstrip())
+    if match is None:
+        return None
+    return (match["relative_city"], True) if match["relative_city"] else (match["city"], False)
+
+
+def city_order_count_question(
+    city: str, focus: CityOrderCountFocus, *, refresh_month: bool = False,
+) -> str:
+    period = ""
+    if refresh_month:
+        period = PREVIOUS_MONTH_PREFIX
+    elif focus["month_start"] is not None:
+        start = date.fromisoformat(focus["month_start"])
+        period = f"{start.year:04d}年{start.month}月"
+    channels = "各渠道" if focus["group_by_channel"] else ""
+    return f"{period}{city}{channels}的订单量"
 
 
 def plan_city_order_count(

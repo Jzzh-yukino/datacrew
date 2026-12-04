@@ -11,13 +11,36 @@ import ClarificationCard from '@/components/ClarificationCard.vue'
 import ApprovalCard from '@/components/ApprovalCard.vue'
 import MetricConfirmationCard from '@/components/MetricConfirmationCard.vue'
 import ResultCard from '@/components/ResultCard.vue'
+import ReportExports from '@/components/ReportExports.vue'
 import { useAsk } from '@/composables/useAsk'
+import { ApiError } from '@/services/api'
 
 const {
   state, running, errorMessage, apiKey, setApiKey,
+  member, credential, signIn, signOut, analysisSelection,
   sessionId, setSessionId, healthDown, healthState, probeNow,
   ask, answerClarification, decideApproval, decideMetric, cancel, reset,
 } = useAsk()
+
+const email = ref('')
+const password = ref('')
+const signingIn = ref(false)
+const loginError = ref('')
+
+async function submitLogin() {
+  signingIn.value = true
+  loginError.value = ''
+  try {
+    await signIn(email.value, password.value)
+  } catch (error) {
+    loginError.value = error instanceof ApiError && error.status === 401
+      ? '邮箱或密码不正确'
+      : '登录暂时不可用'
+  } finally {
+    password.value = ''
+    signingIn.value = false
+  }
+}
 
 // 不可达持续多久：给用户"等了多久"的实感，也帮判断是不是真死了
 const downSeconds = ref(0)
@@ -42,10 +65,22 @@ const phaseMeta = computed(() => PHASE_META[state.value.phase] ?? { label: state
 
 <template>
   <div class="ask-view">
+    <form class="member-login" v-if="!member" @submit.prevent="submitLogin">
+      <label>成员邮箱 <input v-model="email" type="email" autocomplete="username" required /></label>
+      <label>密码 <input v-model="password" type="password" autocomplete="current-password" required /></label>
+      <button class="btn btn-sm" type="submit" :disabled="signingIn">登录</button>
+      <p v-if="loginError" role="alert">{{ loginError }}</p>
+    </form>
+    <div v-else class="member-login">
+      <span>{{ email }}</span>
+      <button class="btn btn-ghost btn-sm" @click="signOut">退出登录</button>
+    </div>
+
     <SessionBar
       :session-id="sessionId"
       :api-key="apiKey"
       :running="running"
+      :member="!!member"
       @update:session-id="setSessionId"
       @update:api-key="setApiKey"
       @reset="reset"
@@ -58,6 +93,12 @@ const phaseMeta = computed(() => PHASE_META[state.value.phase] ?? { label: state
     </div>
 
     <AskForm :disabled="running || healthDown" @submit="ask" />
+
+    <ReportExports
+      v-if="member"
+      :member="member"
+      :selection="running ? null : analysisSelection"
+    />
 
     <div v-if="errorMessage" class="banner error-banner rise">
       <b>出错了</b><span>{{ errorMessage }}</span>
@@ -96,7 +137,7 @@ const phaseMeta = computed(() => PHASE_META[state.value.phase] ?? { label: state
         @decide="decideMetric"
       />
 
-      <ResultCard v-if="state.result" :result="state.result" :api-key="apiKey" />
+      <ResultCard v-if="state.result" :result="state.result" :api-key="credential" />
 
       <p v-if="state.phase === 'cancelled'" class="banner cancel-banner rise">本轮已取消，没有产生结果。轨迹保留在上方供参考。</p>
 
@@ -130,6 +171,15 @@ const phaseMeta = computed(() => PHASE_META[state.value.phase] ?? { label: state
 </template>
 
 <style scoped>
+.member-login {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.member-login label { display: flex; align-items: center; gap: 6px; }
+.member-login input { padding: 6px 10px; }
+.member-login [role='alert'] { color: var(--err); }
 .ask-view {
   display: flex; flex-direction: column; gap: 16px;
   padding: 16px 32px 60px; max-width: 980px; width: 100%;

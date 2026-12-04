@@ -55,6 +55,9 @@ export interface ResultEvent {
   row_count?: number
   chart_url?: string | null
   retry_count?: number
+  refusal?: string | null
+  analysis_id?: string | null
+  row_limit_reached?: boolean
 }
 
 export interface ErrorEvent {

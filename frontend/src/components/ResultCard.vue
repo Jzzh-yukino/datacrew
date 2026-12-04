@@ -9,8 +9,9 @@ import ChartImage from './ChartImage.vue'
 import RowTable from './RowTable.vue'
 import MarkdownBlock from './MarkdownBlock.vue'
 import type { ResultEvent } from '@/types/events'
+import type { Credential } from '@/services/api'
 
-const props = defineProps<{ result: ResultEvent; apiKey: string }>()
+const props = defineProps<{ result: ResultEvent; apiKey: Credential }>()
 const active = ref('conclusion')
 
 const tabs = computed(() => {
@@ -37,9 +38,11 @@ async function copySql() {
 <template>
   <div class="result rise">
     <div class="result-head">
-      <Badge tone="ok">✓ 查询完成</Badge>
+      <Badge v-if="result.refusal" tone="warn">未执行查询</Badge>
+      <Badge v-else tone="ok">✓ 查询完成</Badge>
       <div class="stats">
         <span v-if="result.row_count != null" class="stat"><b>{{ result.row_count }}</b> 行</span>
+        <span v-if="result.row_limit_reached" class="stat warn">已达到返回上限</span>
         <span v-if="result.retry_count" class="stat warn" title="SQL 报错后自动回灌修正的次数">自愈 <b>{{ result.retry_count }}</b> 次</span>
         <span v-if="result.sql" class="stat">七道闸后执行</span>
       </div>

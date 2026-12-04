@@ -3,13 +3,14 @@
 前置：服务已启动（python -m app.main），Docker 里 PG/Redis 健康。
 用法：python scripts/smoke_api.py
 """
+import argparse
 import asyncio
 import json
+from pathlib import Path
 
 import httpx
 
 BASE = "http://127.0.0.1:8000"
-KEY = {"X-API-Key": "dev-key-001"}
 
 
 async def read_sse(resp: httpx.Response) -> list[dict]:
@@ -36,7 +37,8 @@ def _show(events: list[dict]) -> dict | None:
     return next((e["data"] for e in events if e["event"] == "result"), None)
 
 
-async def main() -> None:
+async def main(key: str) -> None:
+    headers = {"X-API-Key": key}
     async with httpx.AsyncClient(base_url=BASE, timeout=60) as c:
         # 1. 鉴权：无 key / 错 key 都必须是 401
         r = await c.post("/ask", json={"question": "test"})
@@ -49,7 +51,7 @@ async def main() -> None:
         async with c.stream(
             "POST", "/ask",
             json={"question": "上个月有多少下单用户", "session_id": "smoke-s1"},
-            headers=KEY,
+            headers=headers,
         ) as resp:
             events = await read_sse(resp)
         result = _show(events)
@@ -62,7 +64,7 @@ async def main() -> None:
         async with c.stream(
             "POST", "/ask",
             json={"question": "上个月各渠道的销售额是多少", "session_id": "smoke-s2"},
-            headers=KEY,
+            headers=headers,
         ) as resp:
             events = await read_sse(resp)
         clarify = next((e for e in events if e["event"] == "clarification"), None)
@@ -71,7 +73,7 @@ async def main() -> None:
         async with c.stream(
             "POST", "/ask/resume",
             json={"session_id": "smoke-s2", "value": "实付销售额"},
-            headers=KEY,
+            headers=headers,
         ) as resp:
             events2 = await read_sse(resp)
         result = _show(events2)
@@ -84,7 +86,7 @@ async def main() -> None:
         async with c.stream(
             "POST", "/ask",
             json={"question": "给我所有订单列表", "session_id": "smoke-s3"},
-            headers=KEY,
+            headers=headers,
         ) as resp:
             events = await read_sse(resp)
         approval = next((e for e in events if e["event"] == "approval"), None)
@@ -93,7 +95,7 @@ async def main() -> None:
         async with c.stream(
             "POST", "/ask/resume",
             json={"session_id": "smoke-s3", "value": {"approved": True}},
-            headers=KEY,
+            headers=headers,
         ) as resp:
             events2 = await read_sse(resp)
         result = _show(events2)
@@ -103,4 +105,11 @@ async def main() -> None:
     print("\nAPI 冒烟全部通过")
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--key-file", type=Path, help="从本地文件读取已绑定的 API Key")
+    args = parser.parse_args()
+    key = args.key_file.read_text(encoding="utf-8").strip() if args.key_file else "dev-key-001"
+    if not key:
+        parser.error("API Key 不能为空")
+    asyncio.run(main(key))

@@ -31,12 +31,13 @@ from app.agents.query_planner import (
     PREVIOUS_MONTH_PREFIX,
     CityOrderCountPlan,
     build_query_plan_hint,
+    city_order_count_question,
     plan_city_order_count,
 )
 from app.agents.state import AgentState, MetricDecision, MetricDefinition, MetricDraft
 from app.core.logging import get_logger
 from app.domain.sql_policy import INTENT_REFUSAL_TEXT, detect_forbidden_intent
-from app.infra.db import admin_pool  # noqa: TID252  数据截止日查询
+from app.infra.db import ro_pool
 from app.infra.memory import (
     explicitly_stated,
     load_preferences,
@@ -292,7 +293,7 @@ async def _data_as_of(*, fallback_to_today: bool = True) -> str | None:
     系统今天只回答"现在几点"这类问题。查询只读、索引友好。
     """
     try:
-        async with admin_pool().acquire() as conn:
+        async with ro_pool().acquire() as conn:
             latest = await conn.fetchval(
                 "SELECT (max(created_at) AT TIME ZONE 'UTC')::date FROM biz.orders"
             )
@@ -302,29 +303,20 @@ async def _data_as_of(*, fallback_to_today: bool = True) -> str | None:
         return _dt.date.today().isoformat() if fallback_to_today else None
 
 
-# 数据时间范围（min/max，按下单时间）进程内缓存：60s 足够新鲜，省掉每次生成
-# （含自愈重试）都查一次库；DDL/重灌数据 60s 内自然过期。
-_DATA_BOUNDS_TTL_S = 60.0
-_data_bounds_cache: tuple[str, str, float] | None = None
-
-
 async def _data_bounds() -> tuple[str, str]:
-    """数据时间范围 (最早, 最晚) 的 created_at 日期；失败返回 ("", "")。"""
-    global _data_bounds_cache
-    now = time.monotonic()
-    if _data_bounds_cache and _data_bounds_cache[2] > now:
-        return _data_bounds_cache[0], _data_bounds_cache[1]
+    """当前只读身份可见的下单日期范围，统一使用 UTC。"""
     try:
-        async with admin_pool().acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT min(created_at)::date AS lo, max(created_at)::date AS hi FROM biz.orders"
-            )
-        lo, hi = str(row["lo"]), str(row["hi"])
+        row = await ro_pool().fetchrow(
+            """
+            SELECT (min(created_at) AT TIME ZONE 'UTC')::date AS lo,
+                   (max(created_at) AT TIME ZONE 'UTC')::date AS hi
+            FROM biz.orders
+            """
+        )
+        return (row["lo"].isoformat(), row["hi"].isoformat()) if row["lo"] else ("", "")
     except Exception as e:
-        log.warning("data_bounds.fallback", extra={"context": {"reason": str(e)[:100]}})
+        log.warning("data_bounds.fallback", extra={"context": {"reason": str(e)[:120]}})
         return "", ""
-    _data_bounds_cache = (lo, hi, now + _DATA_BOUNDS_TTL_S)
-    return lo, hi
 
 
 # ---------------------------------------------------------------- SchemaCurator
@@ -801,9 +793,22 @@ async def insight_writer_node(state: AgentState) -> dict[str, Any]:
     chart_url = None
     chart_note = None
     try:
-        chart_url, chart_note = await _maybe_chart(result, state["question"])
+        scope = state.get("api_key_hash") or ""
+        owner = scope if scope.startswith(("member-", "service-")) else None
+        chart_url, chart_note = await _maybe_chart(result, state["question"], owner)
     except Exception as e:  # 兜底：图表是增强不是依赖
         chart_note = f"chart skipped: {type(e).__name__}"
+
+    focus = None
+    if result.get("ok") and state.get("sql_origin") in ("controlled_compiler", "controlled_cache"):
+        plan = plan_city_order_count(
+            state["question"], state["schema_context"], state.get("data_as_of"),
+        )
+        if plan is not None:
+            focus = plan.focus()
+            if state.get("inherited_city_context"):
+                query = city_order_count_question(plan.city, focus)
+                summary = f"本次查询：{query}。\n\n{summary}"
 
     insight = {"summary": summary.strip(), "row_count": result.get("row_count")}
     if chart_url:
@@ -812,6 +817,7 @@ async def insight_writer_node(state: AgentState) -> dict[str, Any]:
     chart_detail = "generated" if chart_url else (chart_note or "skipped")
     return {
         "insight": insight,
+        "last_city_order_count": focus,
         "status": "done",
         "trace": [_step("insight_writer", started, chart=chart_detail)],
     }
@@ -843,12 +849,14 @@ def _chart_points(result: dict) -> list[list] | None:
     return points or None
 
 
-async def _maybe_chart(result: dict, question: str) -> tuple[str | None, str | None]:
+async def _maybe_chart(
+    result: dict, question: str, owner: str | None,
+) -> tuple[str | None, str | None]:
     """有结构化结果就生成柱状图；返回 (url, note)。note 供 trace 排障。"""
     points = _chart_points(result)
     if points is None:
         return None, "skipped: no numeric column"
-    chart = await generate_chart("bar", points, title=question[:30])
+    chart = await generate_chart("bar", points, title=question[:30], owner=owner)
     if not chart.get("ok"):
         return None, f"skipped: {chart.get('error_type')}"
     return chart["url"], None

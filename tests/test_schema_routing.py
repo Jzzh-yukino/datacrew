@@ -60,7 +60,7 @@ class TestDimensionIndex:
         """降级：值索引是增强不是依赖，构建失败返回空词典而不是抛错。"""
         from app.tools import schema_search as mod
 
-        async def boom():
+        async def boom(_conn):
             raise RuntimeError("pg down")
 
         monkeypatch.setattr(mod, "_build_dimension_index", boom)

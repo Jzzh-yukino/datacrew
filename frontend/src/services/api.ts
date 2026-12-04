@@ -16,22 +16,69 @@ export class ApiError extends Error {
  *  导出它是为了让健康探测（useHealth）打到同一个后端，别各写各的。 */
 export const API_BASE: string = import.meta.env.VITE_API_BASE ?? ''
 
-function authHeaders(apiKey: string): Record<string, string> {
+export type MemberCredential = { accessToken: string }
+export type Credential = string | MemberCredential
+export type AnalysisSelection = { session_id: string; analysis_id: string }
+export type ReportExport = {
+  id: string
+  question: string
+  status: 'queued' | 'running' | 'retrying' | 'ready' | 'failed' | 'revoked'
+}
+
+function authHeaders(credential: Credential): Record<string, string> {
   const h: Record<string, string> = { 'Content-Type': 'application/json' }
-  if (apiKey) h['X-API-Key'] = apiKey
+  if (typeof credential !== 'string') h.Authorization = `Bearer ${credential.accessToken}`
+  else if (credential) h['X-API-Key'] = credential
   return h
+}
+
+export async function loginMember(email: string, password: string): Promise<MemberCredential> {
+  const res = await fetch(API_BASE + '/auth/login', {
+    method: 'POST',
+    headers: authHeaders(''),
+    body: JSON.stringify({ email, password }),
+  })
+  if (!res.ok) throw new ApiError(res.status, await safeText(res))
+  const { access_token } = await res.json() as { access_token: string }
+  return { accessToken: access_token }
+}
+
+export async function submitAnalysisExport(
+  selection: AnalysisSelection, member: MemberCredential,
+): Promise<ReportExport> {
+  const res = await fetch(API_BASE + '/reports', {
+    method: 'POST',
+    headers: authHeaders(member),
+    body: JSON.stringify(selection),
+  })
+  if (!res.ok) throw new ApiError(res.status, await safeText(res))
+  return res.json()
+}
+
+export async function listReportExports(member: MemberCredential): Promise<ReportExport[]> {
+  const res = await fetch(API_BASE + '/reports', { headers: authHeaders(member) })
+  if (!res.ok) throw new ApiError(res.status, await safeText(res))
+  return res.json()
+}
+
+export async function downloadReportExport(id: string, member: MemberCredential): Promise<Blob> {
+  const res = await fetch(API_BASE + `/reports/${encodeURIComponent(id)}/download`, {
+    headers: authHeaders(member),
+  })
+  if (!res.ok) throw new ApiError(res.status, await safeText(res))
+  return res.blob()
 }
 
 /** 通用的 POST SSE：把响应流转成结构化事件序列。 */
 export async function* postSse(
   path: string,
   body: unknown,
-  apiKey: string,
+  credential: Credential,
   signal?: AbortSignal,
 ): AsyncGenerator<AskEvent> {
   const res = await fetch(API_BASE + path, {
     method: 'POST',
-    headers: authHeaders(apiKey),
+    headers: authHeaders(credential),
     body: JSON.stringify(body),
     signal,
   })
@@ -82,29 +129,32 @@ export async function* postSse(
 export function askStream(
   question: string,
   sessionId: string,
-  apiKey: string,
+  credential: Credential,
   signal?: AbortSignal,
 ): AsyncGenerator<AskEvent> {
-  return postSse('/ask', { question, session_id: sessionId }, apiKey, signal)
+  return postSse('/ask', { question, session_id: sessionId }, credential, signal)
 }
 
 /** 恢复澄清、查询审批或口径确认。 */
 export function resumeStream(
   sessionId: string,
   value: string | { approved: boolean } | MetricDecision,
-  apiKey: string,
+  credential: Credential,
   signal?: AbortSignal,
 ): AsyncGenerator<AskEvent> {
-  return postSse('/ask/resume', { session_id: sessionId, value }, apiKey, signal)
+  return postSse('/ask/resume', { session_id: sessionId, value }, credential, signal)
 }
 
-/** 图表下载（/files 需要 X-API-Key，<img> 做不到，只能 fetch + blob）。 */
+/** 图表下载需要调用方凭证，先用 fetch 取回 Blob。 */
 export async function fetchFileObjectUrl(
   filePath: string,
-  apiKey: string,
+  credential: Credential,
   signal?: AbortSignal,
 ): Promise<string> {
-  const res = await fetch(API_BASE + filePath, { headers: authHeaders(apiKey), signal })
+  if (typeof credential !== 'string' && !/^\/charts\/[0-9a-f-]+$/.test(filePath)) {
+    throw new ApiError(400, '无效的成员图表地址')
+  }
+  const res = await fetch(API_BASE + filePath, { headers: authHeaders(credential), signal })
   if (!res.ok) throw new ApiError(res.status, await safeText(res))
   const blob = await res.blob()
   return URL.createObjectURL(blob)

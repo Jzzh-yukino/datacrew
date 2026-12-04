@@ -69,6 +69,13 @@ class TraceStep(TypedDict, total=False):
     detail: dict[str, Any]
 
 
+class CityOrderCountFocus(TypedDict):
+    """最近一次成功的城市订单量查询，月份使用已解析的 UTC 自然月。"""
+    city: str
+    month_start: str | None
+    group_by_channel: bool
+
+
 class AgentState(TypedDict, total=False):
     # ---- 输入 ----
     question: str
@@ -76,6 +83,7 @@ class AgentState(TypedDict, total=False):
     api_key_hash: str
     clarified_answer: str | None   # 用户对澄清问题的回答（resume 时注入）
     dialogue_context: dict[str, Any] | None  # 应用层注入的短期记忆，只读
+    inherited_city_context: bool | None
 
     # ---- SchemaCurator 产物 ----
     schema_context: dict[str, Any]     # {"tables": [...], "metrics": [...]}
@@ -99,6 +107,7 @@ class AgentState(TypedDict, total=False):
 
     # ---- InsightWriter 产物 ----
     insight: dict[str, Any] | None     # {"summary": str, "chart_data": [...]}
+    last_city_order_count: CityOrderCountFocus | None
 
     # ---- 拒答（元数据类问题：表结构/列数/索引，正确答法被表白名单禁止）----
     refusal: str | None                # 拒答话术；非错误，是正常终态（status=done）

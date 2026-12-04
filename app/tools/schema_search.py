@@ -26,9 +26,13 @@ from __future__ import annotations
 
 import re
 import time
+from uuid import UUID
+
+import asyncpg
 
 from app.core.logging import get_logger
 from app.infra.cache import cache_get, cache_set
+from app.infra.db import ro_pool
 from app.tools.schema_registry import load_allowed_tables, load_metric_definitions
 
 log = get_logger(__name__)
@@ -40,8 +44,7 @@ FULL_SCHEMA_MAX_TABLES = 10
 
 # 维度值索引：只索引 text/varchar 且 distinct ≤ 上限的列（低基数 = 维度）
 _DIM_MAX_DISTINCT = 50
-# v2：把 metric_definitions 排除出维度索引（口径名不是维度取值，见下）
-_DIM_INDEX_KEY = "datacrew:dim_index:v2"
+_DIM_INDEX_KEY = "datacrew:dim_index:v3"
 _DIM_INDEX_TTL_S = 3600
 _L1_TTL_S = 60.0
 _TEXT_COLUMNS_SQL = """
@@ -58,7 +61,7 @@ ORDER BY table_name, column_name
 # 标识符白名单：绝不把未校验的名字拼进 SQL（表/列名来自 information_schema，仍再校验一次）
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-_l1_dim: tuple[dict[str, list[list[str]]], float] | None = None
+_l1_dim: tuple[UUID, float, dict[str, list[list[str]]]] | None = None
 
 
 def _ngram_score(term: str, text: str) -> int:
@@ -76,51 +79,53 @@ def _ngram_score(term: str, text: str) -> int:
     return sum(1 for i in range(len(term) - 1) if term[i : i + 2] in text)
 
 
-async def _build_dimension_index() -> dict[str, list[list[str]]]:
+async def _build_dimension_index(conn: asyncpg.Connection) -> dict[str, list[list[str]]]:
     """扫描 biz 的 text 列，建 值 → [[表, 列], ...] 词典（跳过非低基数列）。"""
-    from app.infra.db import admin_pool  # 局部导入：避免工具层与连接层循环依赖
-
     index: dict[str, list[list[str]]] = {}
-    async with admin_pool().acquire() as conn:
-        columns = await conn.fetch(_TEXT_COLUMNS_SQL)
-        for row in columns:
-            table, column = row["table_name"], row["column_name"]
-            if not (_IDENT_RE.match(table) and _IDENT_RE.match(column)):
+    for row in await conn.fetch(_TEXT_COLUMNS_SQL):
+        table, column = row["table_name"], row["column_name"]
+        if not (_IDENT_RE.match(table) and _IDENT_RE.match(column)):
+            continue
+        values = await conn.fetch(
+            'SELECT DISTINCT "' + column + '" AS v FROM biz."' + table + '"'
+            ' WHERE "' + column + '" IS NOT NULL LIMIT ' + str(_DIM_MAX_DISTINCT + 1)
+        )
+        if len(values) > _DIM_MAX_DISTINCT:
+            continue
+        for v in values:
+            key = str(v["v"]).strip()
+            if len(key) < 2:
                 continue
-            values = await conn.fetch(
-                'SELECT DISTINCT "' + column + '" AS v FROM biz."' + table + '"'
-                ' WHERE "' + column + '" IS NOT NULL LIMIT ' + str(_DIM_MAX_DISTINCT + 1)
-            )
-            if len(values) > _DIM_MAX_DISTINCT:
-                continue  # 高基数（如 users.name）：不是维度，索引它只会制造噪声
-            for v in values:
-                key = str(v["v"]).strip()
-                if len(key) < 2:
-                    continue
-                pair = [table, column]
-                bucket = index.setdefault(key, [])
-                if pair not in bucket:
-                    bucket.append(pair)
+            pair = [table, column]
+            bucket = index.setdefault(key, [])
+            if pair not in bucket:
+                bucket.append(pair)
     return index
 
 
 async def load_dimension_index(use_cache: bool = True) -> dict[str, list[list[str]]]:
     """值→(表,列) 词典（Redis 1h + 进程内 L1）。任何失败返回空词典（降级=不增补表）。"""
     global _l1_dim
-    if use_cache and _l1_dim is not None and _l1_dim[1] > time.monotonic():
-        return _l1_dim[0]
-    if use_cache:
-        cached = await cache_get(_DIM_INDEX_KEY)
-        if cached:
-            _l1_dim = (cached, time.monotonic() + _L1_TTL_S)
-            return cached
     try:
-        index = await _build_dimension_index()
+        async with ro_pool().acquire() as conn, conn.transaction(
+            readonly=True, isolation="repeatable_read"
+        ):
+            tenant = await conn.fetchval("SELECT id FROM iam.tenants")
+            if tenant is None:
+                return {}
+            key = f"{_DIM_INDEX_KEY}:{tenant}"
+            if use_cache and _l1_dim and _l1_dim[0] == tenant and _l1_dim[1] > time.monotonic():
+                return _l1_dim[2]
+            cached = await cache_get(key) if use_cache else None
+            if cached is not None:
+                _l1_dim = (tenant, time.monotonic() + _L1_TTL_S, cached)
+                return cached
+            index = await _build_dimension_index(conn)
     except Exception as e:  # 降级：值索引是增强，不是依赖
         log.warning("dim_index.build_failed", extra={"context": {"reason": str(e)[:120]}})
         return {}
-    await cache_set(_DIM_INDEX_KEY, index, _DIM_INDEX_TTL_S)
-    _l1_dim = (index, time.monotonic() + _L1_TTL_S)
+    await cache_set(key, index, _DIM_INDEX_TTL_S)
+    _l1_dim = (tenant, time.monotonic() + _L1_TTL_S, index)
     log.info("dim_index.built", extra={"context": {"values": len(index)}})
     return index
 

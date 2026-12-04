@@ -1,6 +1,8 @@
-import { ref, onScopeDispose } from 'vue'
+import { computed, ref, onScopeDispose } from 'vue'
 import { askReducer, initialState, type AskState } from '@/services/reducer'
-import { askStream, resumeStream, ApiError } from '@/services/api'
+import {
+  askStream, resumeStream, loginMember, ApiError, type AnalysisSelection, type MemberCredential,
+} from '@/services/api'
 import { createRound, type Round, type Settlement } from '@/services/round'
 import { getSessionId, setSessionId, onSessionChange } from '@/services/session'
 import { useHealth } from '@/composables/useHealth'
@@ -34,6 +36,9 @@ export function useAsk() {
   const running = ref(false)
   const errorMessage = ref('')
   const apiKey = ref(loadApiKey())
+  const member = ref<MemberCredential | null>(null)
+  const analysisSelection = ref<AnalysisSelection | null>(null)
+  const credential = computed(() => member.value ?? apiKey.value)
   const sessionId = ref(getSessionId())
   // 会话被别处（侧栏）修改时同步过来：单一事实源，不各持一份
   const offSession = onSessionChange((v) => { sessionId.value = v })
@@ -55,6 +60,19 @@ export function useAsk() {
     }
   }
 
+  async function signIn(email: string, password: string) {
+    const next = await loginMember(email, password)
+    cancel()
+    reset()
+    member.value = next
+  }
+
+  function signOut() {
+    cancel()
+    reset()
+    member.value = null
+  }
+
   function fail(msg: string) {
     errorMessage.value = msg
     state.value = askReducer(state.value, { type: 'event', ev: { event: 'error', message: msg } })
@@ -72,12 +90,18 @@ export function useAsk() {
     running.value = true
     errorMessage.value = ''
     const r = round
+    const sourceSession = sessionId.value
     if (!r) return
     r.arm()
     try {
       for await (const ev of gen) {
         if (r.settled) return // 已被取消/超时收口：迟到的事件不再改状态
         state.value = askReducer(state.value, { type: 'event', ev })
+        if (ev.event === 'result') {
+          analysisSelection.value = ev.analysis_id
+            ? { session_id: sourceSession, analysis_id: ev.analysis_id }
+            : null
+        }
         r.arm() // 每个事件都是"活着"的证据，重置 deadline
       }
       if (r.settled !== 'cancelled' && state.value.phase === 'running') {
@@ -112,19 +136,20 @@ export function useAsk() {
   }
 
   function ask(question: string) {
+    analysisSelection.value = null
     state.value = askReducer(state.value, { type: 'start', question })
     const r = newRound()
-    return run(askStream(question, sessionId.value, apiKey.value, r.signal))
+    return run(askStream(question, sessionId.value, credential.value, r.signal))
   }
 
   function answerClarification(answer: string) {
     const r = newRound()
-    return run(resumeStream(sessionId.value, answer, apiKey.value, r.signal))
+    return run(resumeStream(sessionId.value, answer, credential.value, r.signal))
   }
 
   function decideApproval(approved: boolean) {
     const r = newRound()
-    return run(resumeStream(sessionId.value, { approved }, apiKey.value, r.signal))
+    return run(resumeStream(sessionId.value, { approved }, credential.value, r.signal))
   }
 
   function decideMetric(approved: boolean) {
@@ -133,7 +158,7 @@ export function useAsk() {
     state.value = askReducer(state.value, { type: 'resume' })
     const r = newRound()
     return run(resumeStream(
-      sessionId.value, { draft_id, version, definition_digest, approved }, apiKey.value, r.signal,
+      sessionId.value, { draft_id, version, definition_digest, approved }, credential.value, r.signal,
     ))
   }
 
@@ -146,12 +171,14 @@ export function useAsk() {
     round?.disarm()
     round?.settle('failed')
     state.value = askReducer(state.value, { type: 'reset' })
+    analysisSelection.value = null
     errorMessage.value = ''
     running.value = false
   }
 
   return {
     state, running, errorMessage, apiKey, setApiKey,
+    member, credential, signIn, signOut, analysisSelection,
     sessionId, setSessionId: setSessionIdValue,
     healthState, healthDown, probeNow,
     ask, answerClarification, decideApproval, decideMetric, cancel, reset,

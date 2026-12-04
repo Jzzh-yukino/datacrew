@@ -12,6 +12,9 @@ export default defineConfig({
     strictPort: true, // 端口被占时直接失败：绝不静默换端口（曾因此误连到别的实例）
     port: 5173,
     proxy: {
+      '/auth': { target: 'http://127.0.0.1:8000', changeOrigin: true },
+      '/charts': { target: 'http://127.0.0.1:8000', changeOrigin: true },
+      '/reports': { target: 'http://127.0.0.1:8000', changeOrigin: true },
       '/ask': { target: 'http://127.0.0.1:8000', changeOrigin: true },
       '/files': { target: 'http://127.0.0.1:8000', changeOrigin: true },
       '/health': { target: 'http://127.0.0.1:8000', changeOrigin: true },

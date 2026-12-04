@@ -12,25 +12,36 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
 import sys
 import time
+from contextlib import closing
 from datetime import date
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import uuid4
 
+import psycopg
 import pytest
+from argon2 import PasswordHasher
 from asyncpg import Connection
+from httpx import ASGITransport, AsyncClient
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from openai.resources.chat.completions import AsyncCompletions
 from openai.types.chat import ChatCompletion
+from psycopg import sql
+from pydantic import SecretStr
 
 from app.agents.chat import chat_json
 from app.agents.supervisor import build_graph
+from app.api.main import app
+from app.application import ask_service
 from app.core.config import get_settings
+from app.infra.db import admin_pool
 from app.tools import schema_registry
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -143,6 +154,183 @@ def test_tools_discovered(mcp: McpStdio) -> None:
     ]
 
 
+@needs_pg
+def test_company_order_counts_are_isolated(mcp: McpStdio, monkeypatch) -> None:
+    """两个公司的只读身份对同一 SQL 得到各自的订单量，未绑定身份看不到订单。"""
+    tag = uuid4().hex[:12]
+    city = "北京"
+    private_city = f"private_{tag}"
+    role = f"reader_{tag}"
+    password = uuid4().hex
+    emails = [f"{tag}-{company}@example.test" for company in ("demo", "other")]
+    dsn = urlsplit(get_settings().pg_ro_dsn)
+    authority = dsn.netloc.rsplit("@", 1)[-1]
+    tenant_dsn = dsn._replace(netloc=f"{role}:{password}@{authority}").geturl()
+    query = {"sql": f"SELECT count(*) FROM biz.orders WHERE channel = '{tag}'"}
+    with psycopg.connect(get_settings().pg_admin_dsn, autocommit=True) as db:
+        db.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {} IN ROLE datacrew_ro").format(
+            sql.Identifier(role), sql.Literal(password)
+        ))
+        tenant_id = None
+        try:
+            customer = db.execute(
+                "INSERT INTO biz.users(name, city, channel_source)"
+                " VALUES (%s, %s, 'app') RETURNING id", (tag, city),
+            ).fetchone()[0]
+            db.execute(
+                "INSERT INTO biz.orders(user_id, channel, gmv_amount, pay_amount,"
+                " order_status, created_at) VALUES (%s, %s, 1, 1, 'paid', DATE '2001-04-09')",
+                (customer, tag),
+            )
+            monkeypatch.setenv("PG_RO_DSN", tenant_dsn)
+            with closing(McpStdio()) as other:
+                assert other.call("sql_execute", query)["rows"] == [[0]]
+                tenant_id = db.execute(
+                    "INSERT INTO iam.tenants(name, reader_role) VALUES (%s, %s) RETURNING id",
+                    (tag, role),
+                ).fetchone()[0]
+                second = db.execute(
+                    "INSERT INTO biz.users(tenant_id, name, city, channel_source)"
+                    " VALUES (%s, %s, %s, 'app') RETURNING id", (tenant_id, tag, city),
+                ).fetchone()[0]
+                db.execute(
+                    "INSERT INTO biz.users(tenant_id, name, city, channel_source)"
+                    " VALUES (%s, %s, %s, 'app')", (tenant_id, tag, private_city),
+                )
+                db.execute(
+                    "INSERT INTO biz.orders(tenant_id, user_id, channel, gmv_amount,"
+                    " pay_amount, order_status, created_at) SELECT %s, %s, %s, 1, 1, 'paid', d"
+                    " FROM (VALUES (DATE '2001-03-12'), (DATE '2001-04-09'),"
+                    " (DATE '2001-04-09')) dates(d)",
+                    (tenant_id, second, tag),
+                )
+                assert mcp.call("sql_execute", query)["rows"] == [[1]]
+                assert other.call("sql_execute", query)["rows"] == [[3]]
+                resolve = {"value": private_city}
+                assert other.call("resolve_dimension_values", resolve)["matches"] == [
+                    {"table": "users", "column": "city"}
+                ]
+                assert mcp.call("resolve_dimension_values", resolve)["matches"] == []
+                password_hash = PasswordHasher().hash(password)
+                db.execute(
+                    """
+                    INSERT INTO iam.members(tenant_id, email, password_hash, role)
+                    SELECT id, %s, %s, 'analyst' FROM iam.tenants WHERE reader_role='datacrew_ro'
+                    UNION ALL SELECT %s, %s, %s, 'analyst'
+                    """,
+                    (emails[0], password_hash, tenant_id, emails[1], password_hash),
+                )
+                monkeypatch.setattr(get_settings(), "tenant_reader_dsns", {
+                    role: SecretStr(tenant_dsn),
+                })
+                monkeypatch.setattr(
+                    get_settings(), "auth_jwt_secret", SecretStr("tests-" + uuid4().hex),
+                )
+                monkeypatch.setattr(get_settings(), "llm_mode", "mock")
+                monkeypatch.setattr(ask_service, "_graph", None)
+                with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+                    runner.run(_check_company_ask(city, emails, password))
+        finally:
+            db.execute("DELETE FROM iam.members WHERE email = ANY(%s)", (emails,))
+            db.execute("DELETE FROM biz.orders WHERE channel = %s", (tag,))
+            db.execute("DELETE FROM biz.users WHERE name = %s", (tag,))
+            if tenant_id is not None:
+                db.execute("DELETE FROM iam.tenants WHERE id = %s", (tenant_id,))
+            db.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+
+
+async def _check_company_ask(city: str, emails: list[str], password: str) -> None:
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        session = uuid4().hex
+
+        async def ask(email: str, question: str) -> dict:
+            login = await client.post("/auth/login", json={"email": email, "password": password})
+            assert login.status_code == 200
+            result = await client.post(
+                "/ask",
+                json={"session_id": session, "question": question},
+                headers={"Authorization": f"Bearer {login.json()['access_token']}"},
+            )
+            events = [
+                json.loads(line[6:])
+                for line in result.text.splitlines()
+                if line.startswith("data: ")
+            ]
+            assert result.status_code == 200 and events and events[-1]["event"] == "result", events
+            return events[-1]
+
+        demo = await ask(emails[0], f"2001年4月{city}的订单量")
+        other = await ask(emails[1], f"2001年4月{city}的订单量")
+        assert demo["rows"] == [[1]]
+        assert other["rows"] == [[2]]
+        previous = await ask(emails[1], f"上个月{city}的订单量")
+        assert previous["rows"] == [[1]]
+        assert "2001-03-01" in previous["sql"]
+        await _check_service_accounts(client, city, emails)
+
+
+async def _check_service_accounts(client: AsyncClient, city: str, emails: list[str]) -> None:
+    from scripts.manage_service_keys import bind_key, revoke_key
+
+    roles = [
+        await admin_pool().fetchval(
+            """
+            SELECT t.reader_role FROM iam.tenants t
+            JOIN iam.members m ON m.tenant_id=t.id WHERE m.email=$1
+            """,
+            email,
+        )
+        for email in emails
+    ]
+    keys = [uuid4().hex for _ in range(3)]
+    names = [f"test-{uuid4().hex}" for _ in roles]
+    try:
+        await bind_key(roles[0], names[0], keys[0])
+        await bind_key(roles[1], names[1], keys[1])
+        await bind_key(roles[1], names[1], keys[2])
+        with pytest.raises(ValueError, match="assigned elsewhere"):
+            await bind_key(roles[0], names[0], keys[1])
+        headers = [{"X-API-Key": key} for key in keys]
+        session = uuid4().hex
+        question = {"session_id": session, "question": f"2001年4月{city}各渠道的订单量"}
+        chart = None
+        for auth, expected in zip(headers[:2], (1, 2), strict=True):
+            response = await client.post("/ask", json=question, headers=auth)
+            assert response.status_code == 200, response.text
+            result = [
+                json.loads(line[6:])
+                for line in response.text.splitlines()
+                if line.startswith("data: ")
+            ][-1]
+            assert result["rows"][0][1] == expected
+            chart = result["chart_url"]
+        assert chart and (await client.get(chart, headers=headers[0])).status_code == 404
+        assert (await client.get(chart, headers=headers[2])).status_code == 200
+
+        pending = await client.post(
+            "/ask",
+            json={"session_id": session, "question": "上个月各渠道的销售额是多少"},
+            headers=headers[1],
+        )
+        assert "event: clarification" in pending.text
+        decision = {"session_id": session, "value": "实付销售额"}
+        denied = await client.post("/ask/resume", json=decision, headers=headers[0])
+        assert denied.status_code == 409
+        await revoke_key(roles[1], names[1], keys[1])
+        revoked = await client.post("/ask/resume", json=decision, headers=headers[1])
+        assert revoked.status_code == 401
+        valid = await client.post("/ask/resume", json=decision, headers=headers[2])
+        assert valid.status_code == 200 and "event: result" in valid.text
+        assert (await client.get("/auth/members", headers=headers[2])).status_code == 401
+    finally:
+        await admin_pool().execute(
+            "DELETE FROM iam.service_accounts WHERE name = ANY($1::text[])", names,
+        )
+
+
 def test_sandbox_compute_inside_mcp(mcp: McpStdio) -> None:
     """D7 回归：沙箱在 MCP server 进程里必须正常返回（stdin 继承事故的守卫）。"""
     started = time.perf_counter()
@@ -197,7 +385,8 @@ def test_schema_search_inside_mcp(mcp: McpStdio) -> None:
 def test_describe_schema_returns_order_user_foreign_key(mcp: McpStdio) -> None:
     result = mcp.call("describe_schema", {"table": "orders"})
     assert result["foreign_keys"] == [
-        {"columns": ["user_id"], "referenced_table": "users", "referenced_columns": ["id"]}
+        {"columns": ["user_id", "tenant_id"], "referenced_table": "users",
+         "referenced_columns": ["id", "tenant_id"]}
     ]
 
 
@@ -224,7 +413,8 @@ def test_resolve_dimension_values_maps_beijing_to_city(mcp: McpStdio) -> None:
     [
         (
             "describe_schema", {"table": "orders"}, "foreign_keys",
-            [{"columns": ["user_id"], "referenced_table": "users", "referenced_columns": ["id"]}],
+            [{"columns": ["user_id", "tenant_id"], "referenced_table": "users",
+              "referenced_columns": ["id", "tenant_id"]}],
         ),
         (
             "resolve_dimension_values", {"value": "北京"}, "matches",

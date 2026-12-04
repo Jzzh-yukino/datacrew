@@ -24,7 +24,7 @@ st.set_page_config(page_title="DataCrew 问数 Demo", page_icon="📊", layout="
 with st.sidebar:
     st.header("连接配置")
     api_base = st.text_input("API 地址", value="http://127.0.0.1:8000")
-    api_key = st.text_input("API Key", value="dev-key-001")
+    api_key = st.text_input("API Key", value="dev-key-001", type="password")
     session_id = st.text_input("会话 ID", value="demo-session-1")
     st.caption("同一会话 ID 的状态跨请求延续；换 ID 即开新会话")
     st.divider()
@@ -168,10 +168,14 @@ if st.session_state.get("result"):
         if res.get("sql"):
             with st.expander("查看 SQL"):
                 st.code(res["sql"], language="sql")
-        # 图表 URL 是 API 端路径（/files/...），用 API 地址拼全；
-        # 直接相对引用会解析到 Streamlit 自己的端口导致裂图
-        if res.get("chart_url"):
-            st.image(api_base + res["chart_url"], caption="查询结果图表")
+        chart_url = res.get("chart_url") or ""
+        if chart_url.startswith("/charts/"):
+            try:
+                image = httpx.get(api_base + chart_url, headers={"X-API-Key": api_key}, timeout=5)
+                image.raise_for_status()
+                st.image(image.text, caption="查询结果图表")
+            except httpx.HTTPError:
+                st.caption("图表暂时无法加载")
         rows = res.get("rows") or []
         if rows:
             st.dataframe(rows, use_container_width=True)

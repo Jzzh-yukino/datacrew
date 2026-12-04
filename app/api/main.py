@@ -6,8 +6,8 @@
     POST /ask/resume      恢复执行（回答澄清 / 审批决定）
 
 安全（与简历叙事对应）：
-    - X-API-Key 鉴权：白名单制，拒绝即 401
-    - token bucket 限流：每 key 20 次/分钟（Redis 实现，多 worker 一致）
+    - 成员 JWT 和服务账号 API Key 鉴权
+    - token bucket 限流：按调用方计数（Redis 实现，多 worker 一致）
     - 输入长度限制：防超长 prompt 攻击
 """
 from __future__ import annotations
@@ -16,25 +16,32 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+from typing import Annotated
+from uuid import UUID
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from asyncpg import Pool
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import ValidationError
 
 from app.agents.state import MetricDecision
+from app.agents.supervisor import close_checkpointer
+from app.api.auth import Principal, PrincipalAuth, ServiceAuth
+from app.api.auth import router as auth_router
+from app.api.reports import router as reports_router
 from app.application.ask_service import ask, resume
 from app.core.config import get_settings
 from app.core.logging import get_logger, setup_logging
+from app.infra.cache import close_redis, token_bucket
 from app.infra.cache import healthcheck as redis_health
-from app.infra.cache import token_bucket
-from app.infra.db import close_pools, init_pools
+from app.infra.db import close_pools, init_pools, reader_scope, tenant_reader
 from app.infra.db import healthcheck as pg_health
 from app.infra.dialogue_memory import (
-    api_key_fingerprint,
     ensure_dialogue_memory_schema,
     flush_dialogue_memory,
 )
 from app.infra.memory import ensure_memory_schema
+from app.infra.observability import shutdown as shutdown_observability
 from app.infra.sql_cache import sql_cache
 from app.infra.storage import get_storage
 
@@ -64,65 +71,64 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         cache_cleanup.cancel()
         with suppress(asyncio.CancelledError):
             await cache_cleanup
-    await flush_dialogue_memory()
-    await close_pools()
-    from app.agents.supervisor import close_checkpointer
-    from app.infra.cache import close_redis
-
-    await close_checkpointer()
-    await close_redis()
-    from app.infra.observability import shutdown as shutdown_observability
-
-    shutdown_observability()
-    log.info("api.stopped")
+        await flush_dialogue_memory()
+        await close_pools()
+        await close_checkpointer()
+        await close_redis()
+        shutdown_observability()
+        log.info("api.stopped")
 
 
 app = FastAPI(title="DataCrew API", version="0.2.0", lifespan=lifespan)
+app.include_router(auth_router)
+app.include_router(reports_router)
 
-async def require_api_key(x_api_key: str = Header(default="")) -> str:
-    """API Key 白名单鉴权。"""
-    settings = get_settings()
-    if x_api_key not in settings.api_key_set:
-        raise HTTPException(status_code=401, detail="invalid api key")
-    return x_api_key
-
-
-async def rate_limit(api_key: str = Depends(require_api_key)) -> str:
-    """token bucket 限流：每 key 每分钟 RATE_LIMIT_PER_MIN 次。"""
+async def rate_limit(identity: PrincipalAuth) -> Principal:
+    """按成员或服务账号限流，同一服务账号的多个 Key 共用配额。"""
     settings = get_settings()
     allowed = await token_bucket(
-        f"ratelimit:{api_key}", settings.rate_limit_per_min, settings.rate_limit_per_min
+        f"ratelimit:{identity.scope}", settings.rate_limit_per_min, settings.rate_limit_per_min
     )
     if not allowed:
         raise HTTPException(status_code=429, detail="rate limit exceeded")
-    return api_key
+    return identity
 
 
-# /files 本地存储文件服务（/files/charts/xxx.svg）。
-# 最终审查修复：早期用 StaticFiles.mount 裸挂——图表就是各次查询的真实业务
-# 数据，而图表 key 是毫秒时间戳可枚举，端口可达就能无鉴权拖全部历史图表。
-# 现在改成带 require_api_key 的路由，鉴权逻辑与 /ask 同一套（定义在下面，
-# 所以路由注册也放在下面——装饰器在 import 期执行，顺序反了 NameError）。
-# MinIO 模式下由对象存储网关提供 URL，不走这条路（静默跳过）。
+# 兼容本地演示工具的无主文件。在线问数生成的图表走独立的归属校验。
 try:
     get_storage()  # 实例化即确保本地根目录存在
 
-    @app.get("/files/{path:path}", dependencies=[Depends(require_api_key)])
-    async def files(path: str) -> FileResponse:
-        """本地图表/导出文件下载（与 /ask 同鉴权，带路径穿越防护）。"""
+    @app.get("/files/{path:path}")
+    async def files(path: str, service: ServiceAuth) -> FileResponse:
+        """本地演示图表下载，拒绝普通服务账号访问无主文件。"""
         from pathlib import Path as _Path
 
+        if not service.development_only:
+            raise HTTPException(status_code=404, detail="文件不存在")
         root_dir = _Path(get_settings().storage_local_root).resolve()
         target = (root_dir / path).resolve()
         # 路径穿越防护：解析后的绝对路径必须仍在存储根内
-        if not str(target).startswith(str(root_dir)):
+        if not target.is_relative_to(root_dir):
             raise HTTPException(status_code=400, detail="非法路径")
+        if target.relative_to(root_dir).parts[:1] == ("private-charts",):
+            raise HTTPException(status_code=404, detail="文件不存在")
         if not target.is_file():
             raise HTTPException(status_code=404, detail="文件不存在")
         return FileResponse(target)
 
 except Exception:
     pass
+
+
+@app.get("/charts/{chart_id}")
+async def principal_chart(chart_id: UUID, identity: PrincipalAuth) -> Response:
+    storage = get_storage()
+    key = f"private-charts/{identity.scope}/{chart_id}.svg"
+    if not storage.exists(key):
+        raise HTTPException(status_code=404, detail="文件不存在")
+    return Response(
+        storage.get(key), media_type="image/svg+xml", headers={"Cache-Control": "no-store"},
+    )
 
 @app.get("/health")
 async def health() -> dict:
@@ -145,7 +151,7 @@ def _sse(event: dict) -> str:
 
 @app.post("/ask")
 async def ask_endpoint(
-    request: Request, api_key: str = Depends(rate_limit)
+    request: Request, identity: Annotated[Principal, Depends(rate_limit)],
 ) -> StreamingResponse:
     """问数入口（SSE）。body: {"question": "...", "session_id": "..."}"""
     body = await request.json()
@@ -156,10 +162,13 @@ async def ask_endpoint(
     if len(question) > MAX_QUESTION_LEN:
         raise HTTPException(status_code=400, detail=f"question too long (max {MAX_QUESTION_LEN})")
 
+    pool, scope, session_id = await _ask_identity(identity, session_id)
+
     async def gen() -> AsyncIterator[str]:
         try:
-            async for event in ask(question, session_id, api_key_fingerprint(api_key)):
-                yield _sse(event)
+            with reader_scope(pool):
+                async for event in ask(question, session_id, scope):
+                    yield _sse(event)
         except Exception as e:  # 兜底：任何未预期错误都以 SSE 错误事件返回，不挂断连接
             log.exception("ask.failed")
             yield _sse({"event": "error", "message": str(e)})
@@ -169,7 +178,7 @@ async def ask_endpoint(
 
 @app.post("/ask/resume")
 async def resume_endpoint(
-    request: Request, api_key: str = Depends(rate_limit)
+    request: Request, identity: Annotated[Principal, Depends(rate_limit)],
 ) -> StreamingResponse:
     """恢复执行（SSE）。body: {"session_id": "...", "value": "澄清回答" 或 {"approved": true}}"""
     body = await request.json()
@@ -181,7 +190,7 @@ async def resume_endpoint(
     # 也返回 200 + 旧终态。现在先查状态机当前有没有挂起中断、类型对不对。
     from app.application.ask_service import pending_interrupt
 
-    scope = api_key_fingerprint(api_key)
+    pool, scope, session_id = await _ask_identity(identity, session_id)
     interrupt = await pending_interrupt(session_id, scope)
     if interrupt is None:
         raise HTTPException(status_code=409, detail="没有等待恢复的中断（会话未暂停）")
@@ -206,10 +215,22 @@ async def resume_endpoint(
 
     async def gen() -> AsyncIterator[str]:
         try:
-            async for event in resume(session_id, value, scope, interrupt_id=interrupt.id):
-                yield _sse(event)
+            with reader_scope(pool):
+                async for event in resume(session_id, value, scope, interrupt_id=interrupt.id):
+                    yield _sse(event)
         except Exception as e:
             log.exception("resume.failed")
             yield _sse({"event": "error", "message": str(e)})
 
     return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+async def _ask_identity(
+    identity: Principal, session_id: str,
+) -> tuple[Pool, str, str]:
+    if not isinstance(session_id, str) or len(session_id) > 128:
+        raise HTTPException(status_code=400, detail="invalid session ID")
+    pool = tenant_reader(identity.reader_role)
+    if pool is None or await pool.fetchval("SELECT id FROM iam.tenants") != identity.tenant_id:
+        raise HTTPException(status_code=503, detail="company data connection unavailable")
+    return pool, identity.scope, identity.session_key(session_id)

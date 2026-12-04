@@ -11,6 +11,7 @@ from typing import Any
 
 from langgraph.types import Command, Interrupt
 
+from app.agents.query_planner import city_followup_target, city_order_count_question
 from app.agents.supervisor import build_production_graph
 from app.core.logging import get_logger
 from app.infra.dialogue_memory import (
@@ -21,6 +22,7 @@ from app.infra.dialogue_memory import (
     load_dialogue_memory,
     save_dialogue_memory,
 )
+from app.tools.schema_search import load_dimension_index
 
 log = get_logger(__name__)
 
@@ -40,6 +42,40 @@ async def _get_graph():
 
 def _config(session_id: str, api_key_hash: str) -> dict[str, Any]:
     return {"configurable": {"thread_id": f"{api_key_hash}:{session_id}"}}
+
+
+def _request_details(message: str) -> dict[str, Any]:
+    """提示用户补全问题，供下一轮 /ask 使用。"""
+    return {
+        "event": "result", "status": "done", "summary": message, "refusal": message,
+        "sql": None, "columns": None, "rows": None,
+    }
+
+
+def _report_snapshot(values: dict[str, Any]) -> dict[str, Any] | None:
+    result = values.get("sql_result") or {}
+    if values.get("status") != "done" or not result.get("ok"):
+        return None
+    return {
+        "question": values["question"],
+        "summary": (values.get("insight") or {}).get("summary", ""),
+        "sql": result["sql"],
+        "metric_choice": values.get("clarified_answer"),
+        "metric_definition": (values.get("schema_context") or {}).get("session_metric"),
+        "columns": result["columns"],
+        "rows": result["rows"],
+        "row_limit_reached": result.get("row_limit_reached", result.get("truncated", False)),
+    }
+
+
+async def load_analysis_snapshot(
+    session_id: str, scope: str, analysis_id: str,
+) -> dict[str, Any] | None:
+    graph = await _get_graph()
+    config = _config(session_id, scope)
+    config["configurable"]["checkpoint_id"] = analysis_id
+    state = await graph.aget_state(config)
+    return None if state.next else _report_snapshot(state.values)
 
 
 async def _save_turn(
@@ -115,14 +151,19 @@ async def _events_after_stream(graph, config) -> AsyncIterator[dict[str, Any]]:
             "last_error": values.get("last_error"),
         }
         return
+    result = values.get("sql_result") or {}
+    rows = result.get("rows")
+    analysis_id = state.config["configurable"]["checkpoint_id"] if result.get("ok") else None
     yield {
         "event": "result",
         "status": "done",
         "summary": (values.get("insight") or {}).get("summary", ""),
         "sql": values.get("sql"),
-        "columns": (values.get("sql_result") or {}).get("columns"),
-        "rows": (values.get("sql_result") or {}).get("rows"),
-        "row_count": (values.get("sql_result") or {}).get("row_count"),
+        "columns": result.get("columns"),
+        "rows": rows,
+        "row_count": len(rows) if rows is not None else None,
+        "row_limit_reached": result.get("row_limit_reached", False),
+        "analysis_id": analysis_id,
         "chart_url": (values.get("insight") or {}).get("chart_url"),
         "retry_count": values.get("retry_count", 0),
         "refusal": values.get("refusal"),
@@ -142,6 +183,7 @@ async def _events_after_stream(graph, config) -> AsyncIterator[dict[str, Any]]:
 _FRESH_TURN_FIELDS: dict[str, Any] = {
     "clarified_answer": None,
     "dialogue_context": None,
+    "inherited_city_context": None,
     "schema_context": None,
     "ambiguity": None,
     "data_as_of": None,
@@ -178,6 +220,9 @@ async def ask(
     api_key_hash: str = "default",
 ) -> AsyncIterator[dict[str, Any]]:
     """问一次：驱动状态机跑到底或跑到中断点，全程产出 SSE 事件。"""
+    if question.strip().rstrip("。？?") in {"换个指标", "换个指标看看"}:
+        yield _request_details("请指定想查看的指标，例如实付销售额、GMV 或订单量。")
+        return
     graph = await _get_graph()
     log.info("ask.start", extra={"context": {"session_id": session_id}})
     async with dialogue_lock(session_id, api_key_hash) as acquired:
@@ -188,18 +233,35 @@ async def ask(
                 "message": "当前会话上一条请求还在处理，请稍后重试",
             }
             return
-        memory = await load_dialogue_memory(session_id, api_key_hash)
-        graph_question = augment_question(question, memory)
-        context = build_memory_context(memory, question)
-        await _reset_turn_state(graph, session_id, api_key_hash)
         config = _config(session_id, api_key_hash)
+        inherited_question = None
+        if target := city_followup_target(question):
+            city, refresh_month = target
+            dimensions = await load_dimension_index()
+            if ["users", "city"] in dimensions.get(city, []):
+                snapshot = await graph.aget_state(config)
+                focus = snapshot.values.get("last_city_order_count")
+                if focus is None:
+                    yield _request_details(
+                        f"请补充要查询的指标和时间范围，例如「上个月{city}各渠道的订单量」。"
+                    )
+                    return
+                inherited_question = city_order_count_question(
+                    city, focus, refresh_month=refresh_month,
+                )
+        memory = await load_dialogue_memory(session_id, api_key_hash)
+        graph_question = inherited_question or augment_question(question, memory)
+        await _reset_turn_state(graph, session_id, api_key_hash)
         async for ev in _node_events(
             graph.astream(
                 {
                     "question": graph_question,
                     "session_id": session_id,
                     "api_key_hash": api_key_hash,
-                    "dialogue_context": context,
+                    "dialogue_context": (
+                        None if inherited_question else build_memory_context(memory, question)
+                    ),
+                    "inherited_city_context": inherited_question is not None,
                     "status": "running",
                 },
                 config,

@@ -3,7 +3,7 @@
 // wake/notify 跨块信号量死锁：第一个块 yield 完后生成器永不退出，run() 的 for-await
 // 挂住 → 轮次永不 settle → 30s 看门狗把已显示的结果误报成"无新事件"错误。
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { askStream, resumeStream } from '@/services/api'
+import { askStream, loginMember, resumeStream, submitAnalysisExport } from '@/services/api'
 
 // 把 SSE 文本按给定边界切成多块交付，块间留间隔——复刻真实 TCP 分片
 function stubChunked(chunks: string[], gapMs = 2) {
@@ -46,6 +46,32 @@ function frames(...parts: string[]): string {
 
 describe('postSse 多分片流', () => {
   afterEach(() => vi.unstubAllGlobals())
+
+  it('使用成员登录获取的 JWT 发起问数', async () => {
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ access_token: 'member-token' }))
+      .mockResolvedValueOnce(new Response(frames('result')))
+    vi.stubGlobal('fetch', fetch)
+    const credential = await loginMember('analyst@example.test', 'test password')
+    await collect(askStream('北京的订单量', 's1', credential))
+    expect(fetch.mock.calls[0][0]).toBe('/auth/login')
+    expect(fetch.mock.calls[1][1].headers).toEqual({
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer member-token',
+    })
+  })
+
+  it('导出时只提交选中分析的标识，并使用成员凭证', async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ id: 'r1', status: 'queued' }))
+    vi.stubGlobal('fetch', fetch)
+    const selection = { session_id: 'original-session', analysis_id: 'analysis-1' }
+    const report = await submitAnalysisExport(selection, { accessToken: 'member-token' })
+    expect(report.id).toBe('r1')
+    const [path, request] = fetch.mock.calls[0]
+    expect(path).toBe('/reports')
+    expect(request.headers.Authorization).toBe('Bearer member-token')
+    expect(JSON.parse(request.body)).toEqual(selection)
+  })
 
   it('回归：首块之后仍有数据（澄清→resume 终帧跨块）——必须全程收敛', async () => {
     stubChunked([

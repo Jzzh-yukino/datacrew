@@ -8,6 +8,7 @@ defineProps<{
   sessionId: string
   apiKey: string
   running: boolean
+  member?: boolean
 }>()
 const emit = defineEmits<{
   (e: 'update:sessionId', v: string): void
@@ -26,10 +27,11 @@ const emit = defineEmits<{
         @input="emit('update:sessionId', ($event.target as HTMLInputElement).value)"
       />
     </label>
-    <label class="field">
-      <span>API Key <em>X-API-Key 头，白名单鉴权</em></span>
+    <label v-if="!member" class="field">
+      <span>API Key <em>公司服务账号</em></span>
       <input
         :value="apiKey"
+        type="password"
         placeholder="dev-key-001"
         @input="emit('update:apiKey', ($event.target as HTMLInputElement).value)"
       />

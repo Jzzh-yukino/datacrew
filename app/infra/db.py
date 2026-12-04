@@ -1,11 +1,15 @@
-"""PostgreSQL 连接管理：双连接池（管理员 / 只读）。
+"""PostgreSQL 连接管理：管理员池和公司只读池。
 
 安全设计（面试可讲）：
-- pg_ro 连接池固定使用 datacrew_ro 角色（只读、限 schema、读不到 eval）
+- 默认只读池使用 PG_RO_DSN，公司请求使用各自只读角色
 - Agent 执行 SQL 只能走 pg_ro；灌数据/建评测集走 pg_admin
 - 连接即权限：把"Agent 不能干什么"下沉到数据库层，而不是只靠应用层校验
 """
 from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import asyncpg
 from asyncpg import Pool
@@ -17,6 +21,8 @@ log = get_logger(__name__)
 
 _admin_pool: Pool | None = None
 _ro_pool: Pool | None = None
+_tenant_pools: dict[str, Pool] = {}
+_reader: ContextVar[Pool | None] = ContextVar("tenant_reader", default=None)
 
 
 async def init_pools() -> None:
@@ -33,14 +39,26 @@ async def init_pools() -> None:
         _ro_pool = await asyncpg.create_pool(
             s.pg_ro_dsn, min_size=s.pg_pool_min, max_size=s.pg_pool_max, command_timeout=30
         )
+        default_role = await _ro_pool.fetchval("SELECT session_user")
+        _tenant_pools[default_role] = _ro_pool
         log.info("pg.ro_pool.ready")
+    for role, dsn in s.tenant_reader_dsns.items():
+        if role in _tenant_pools:
+            continue
+        pool = await asyncpg.create_pool(
+            dsn.get_secret_value(), min_size=1, max_size=s.pg_pool_max, command_timeout=30
+        )
+        if await pool.fetchval("SELECT session_user") != role:
+            await pool.close()
+            raise RuntimeError(f"Tenant reader DSN does not authenticate as {role}")
+        _tenant_pools[role] = pool
 
 
 async def close_pools() -> None:
     global _admin_pool, _ro_pool
-    for pool in (_admin_pool, _ro_pool):
-        if pool is not None:
-            await pool.close()
+    for pool in {_admin_pool, _ro_pool, *_tenant_pools.values()} - {None}:
+        await pool.close()
+    _tenant_pools.clear()
     _admin_pool = _ro_pool = None
 
 
@@ -52,10 +70,24 @@ def admin_pool() -> Pool:
 
 
 def ro_pool() -> Pool:
-    """只读连接池：Agent 执行 SQL 的唯一通道（datacrew_ro 角色）。"""
-    if _ro_pool is None:
+    """返回当前公司的只读池，未设置请求范围时返回默认池。"""
+    pool = _reader.get() or _ro_pool
+    if pool is None:
         raise RuntimeError("ro_pool 未初始化，请先调用 init_pools()")
-    return _ro_pool
+    return pool
+
+
+def tenant_reader(role: str) -> Pool | None:
+    return _tenant_pools.get(role)
+
+
+@contextmanager
+def reader_scope(pool: Pool | None) -> Iterator[None]:
+    token = _reader.set(pool)
+    try:
+        yield
+    finally:
+        _reader.reset(token)
 
 
 async def healthcheck() -> dict[str, bool]:

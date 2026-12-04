@@ -18,7 +18,7 @@ from app.infra.db import admin_pool, ro_pool
 
 log = get_logger(__name__)
 
-CACHE_KEY = "schema:allowed_tables"
+CACHE_KEY = "schema:allowed_tables:v2"
 CACHE_TTL_S = 3600
 L1_TTL_S = 30  # 进程内缓存短 TTL：要能及时看到 DDL 变更，又要挡掉单进程内的重复读
 

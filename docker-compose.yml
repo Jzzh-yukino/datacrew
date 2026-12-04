@@ -48,10 +48,28 @@ services:
       PG_RO_DSN: postgresql://datacrew_ro:datacrew_ro_pwd@postgres:5432/ecommerce
       REDIS_URL: redis://redis:6379/0
       LLM_MODE: ${LLM_MODE:-mock}
-      API_KEYS: ${API_KEYS:-dev-key-001}
+      APP_ENV: ${APP_ENV:-dev}
+      DEV_DEMO_API_KEY_ENABLED: ${DEV_DEMO_API_KEY_ENABLED:-false}
+      TENANT_READER_DSNS:
+      AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     ports:
       - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  report-worker:
+    profiles: ["reports"]
+    build: .
+    command: ["python", "-m", "celery", "-A", "app.infra.report_worker:celery_app", "worker",
+              "--loglevel=INFO", "--concurrency=1"]
+    environment:
+      PG_ADMIN_DSN: postgresql://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/ecommerce
+      REDIS_URL: redis://redis:6379/0
     depends_on:
       postgres:
         condition: service_healthy

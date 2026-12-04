@@ -128,7 +128,7 @@ sql_generator（最多 3 轮，executor 的 RetryPolicy(max_attempts=2) 兜瞬�
 # 5. 启动 Vue 前端（另开终端；dev 经 Vite proxy 转发到 :8000，免 CORS）
 cd frontend
 npm install
-npm run dev          # http://localhost:5173（X-API-Key 默认 dev-key-001，界面可改）
+npm run dev          # http://localhost:5173（可用公司成员或已绑定的服务账号）
 cd ..
 
 # 6. 测试与 lint（后端 pytest 与前端 vitest 分开计）
@@ -138,6 +138,58 @@ cd frontend; npm run build; npm test; cd ..
 
 # 7. 后续：demo / eval / 压测
 ```
+
+### 启用公司成员登录
+
+新数据库会自动初始化公司和成员表。已有开发库按顺序以数据库所有者执行一次
+`deploy/postgres/init/04_tenant_reads.sql`、`05_members.sql` 和 `06_invitations.sql`，
+现有业务行会归入演示公司。
+
+1. 在服务端设置至少 32 字节的随机 `AUTH_JWT_SECRET`。只需成员登录时可保持
+   `DEV_DEMO_API_KEY_ENABLED=false`，并仅在需要脚本访问时绑定服务账号。
+2. 运行 `python -m scripts.create_company_admin --email admin@example.test`，
+   在终端输入密码。启动 API 和 Vue 后即可在问数页登录。
+3. 管理员用 JWT 调用 `POST /auth/invitations`，请求体包含 `email`，将返回的
+   一次性邀请令牌交给受邀人。受邀人在 24 小时内向 `POST /auth/invitations/accept`
+   提交 `token` 和自选 `password`。管理员用 `GET /auth/members` 查询成员 ID，
+   用 `DELETE /auth/members/{member_id}` 停用本公司的分析员。
+
+新增公司时，由数据库管理员创建继承 `datacrew_ro` 的独立 PostgreSQL 登录角色，
+在 `iam.tenants` 注册该角色，并将该角色的 DSN 加进 `TENANT_READER_DSNS`。
+数据导入时显式指定公司的 `tenant_id`。启动服务后，可以用同一条问数请求检查两家
+公司的结果是否各自正确。自定义反向代理也需要转发 `/auth`、`/charts` 和 `/reports`。
+
+### 启动后台报告导出
+
+已有开发库先以数据库所有者执行一次 `deploy/postgres/init/07_report_exports.sql`。
+使用 Compose 时运行 `docker compose --profile reports up -d --build app report-worker`。
+本地运行 API 时，可在已安装项目依赖的另一终端运行：
+
+```powershell
+python -m celery -A app.infra.report_worker:celery_app worker --pool=solo --loglevel=INFO
+```
+
+成员问数成功后点击「导出当前分析」，可在「我的分析报告」中刷新状态或下载 HTML。
+报告包含当次返回的行数、查询 SQL 和结论。达到返回上限时，结果页和报告都标明上限。
+同一成员重复导出同一次分析会返回同一份报告。Worker 通过 Redis 接收报告 ID，
+使用 PostgreSQL 中的快照生成文件，遇到临时数据库故障最多重试三次。
+
+### 绑定和轮换脚本 API Key
+
+已有库按顺序执行前面的迁移，再以数据库所有者执行一次
+`deploy/postgres/init/08_service_accounts.sql`。原 `API_KEYS` 白名单已停用。
+为脚本实际使用的每把 Key 指定公司和服务账号，终端会隐藏输入：
+
+```powershell
+python -m scripts.manage_service_keys bind --reader-role datacrew_ro --account reporting-script
+python -m scripts.manage_service_keys revoke --reader-role datacrew_ro --account reporting-script
+```
+
+轮换时先用同一个公司和账号绑定新 Key，切换脚本后再撤销旧 Key。Key 继续通过
+`X-API-Key` 发送，同一服务账号的多把 Key 共享会话和限流配额。首次由旧白名单
+切换时，旧会话的待确认请求需要重新提问。冒烟和压测脚本可以通过 `--key-file`
+读取本机凭证。内置演示凭证仅在 `APP_ENV=dev` 且显式开启
+`DEV_DEMO_API_KEY_ENABLED=true` 时可用。
 
 ## 6. 设计决策日志（ADR）
 
@@ -174,9 +226,9 @@ cd frontend; npm run build; npm test; cd ..
 
 - SQL 七道闸：见 `app/tools/sql_guard.py`（D1 实现；`sql_execute.py` 是闸后的执行器）
 - 只读角色 `datacrew_ro`：见 `deploy/postgres/init/02_roles.sql`
-- 限流：Redis token bucket，每 key 20 次/分钟（Redis 故障 fail-open + 告警：限流器挂掉时拒全部请求比不限流更糟，可见性由 /health 的 redis:false 兜底）
+- 限流：Redis token bucket，默认每成员或服务账号 20 次/分钟。Redis 故障会降级，`/health` 报告 Redis 状态。
 - token 预算：喂给洞察节点前单请求上下文截断并告警（D2；cells>200 字符/总量>4000 字符即截断，log.warning 告警）
-- /files 图表下载与 /ask 同鉴权（API Key）+ 路径穿越防护：图表就是历次查询的真实业务数据，而图表 key 是毫秒时间戳可枚举，端口可达不能无鉴权拖全量（最终审查修复，早期是 StaticFiles 裸挂）
+- 图表下载：`/charts/{id}` 校验成员或服务账号归属。`/files` 供显式启用的本地演示读取旧图表。
 - 同 session 多轮提问：每轮开始重置上一轮产物字段（clarified_answer/error/sql/approval/…，thread_id=session_id 的恢复语义只对"一轮内的中断续跑"生效，不把上一轮答案漏进下一轮）；/ask/resume 先校验有没有挂起中断（无→409）再校验 value 形态与中断类型匹配（澄清要字符串、审批要对象）
 - 三级缓存：schema 白名单与口径定义走 L1 进程内（30s TTL）→ L2 Redis（1h）→ L3 PG information_schema；每级 miss 才落下一级，Redis 故障自动降级直查库——缓存是优化不是依赖
 

@@ -46,14 +46,15 @@ class TestJsonableRecursive:
 
 
 class TestFreshTurnFields:
-    """每轮重置字段必须覆盖 AgentState 所有非累积通道。"""
+    """每轮重置覆盖轮内状态，保留跨轮状态。"""
 
     def test_reset_covers_all_per_turn_channels(self) -> None:
         from app.agents.state import AgentState
 
         # trace 是 operator.add 累积通道（排查询链刻意全量保留），不参与重置；
         # 当前问题、会话和身份由每次 astream 输入提供。
-        skip = {"question", "session_id", "api_key_hash", "trace"}
+        # last_city_order_count 是最近一次成功分析的条件，供同会话下一轮使用。
+        skip = {"question", "session_id", "api_key_hash", "trace", "last_city_order_count"}
         missing = set(AgentState.__annotations__) - skip - set(_FRESH_TURN_FIELDS)
         assert not missing, f"这些字段每轮开始会被上一轮污染: {missing}"
 
@@ -143,7 +144,7 @@ class TestExecuteSqlBroadCatch:
 
 
 class TestFilesAuth:
-    """/files 与 /ask 同鉴权 + 路径穿越防护（TestClient，不连 DB）。"""
+    """本地图表仅供显式启用的演示账号读取。"""
 
     def test_files_requires_api_key(self) -> None:
         from fastapi.testclient import TestClient
@@ -154,21 +155,36 @@ class TestFilesAuth:
         r = client.get("/files/charts/x.svg")
         assert r.status_code == 401
 
-    def test_files_rejects_traversal(self) -> None:
-        from fastapi.testclient import TestClient
+    @pytest.mark.usefixtures("db_pools")
+    async def test_files_rejects_traversal(self, monkeypatch) -> None:
+        from httpx import ASGITransport, AsyncClient
 
         from app.api.main import app
+        from app.core.config import get_settings
 
-        client = TestClient(app)
+        monkeypatch.setattr(get_settings(), "app_env", "dev")
+        monkeypatch.setattr(get_settings(), "dev_demo_api_key_enabled", True)
         # %2F 编码的斜线：httpx 客户端会归一化 ../，服务端收到的仍是编码形态
-        r = client.get("/files/..%2F..%2F..%2Fetc%2Fpasswd", headers={"x-api-key": "dev-key-001"})
-        assert r.status_code in (400, 404)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            result = await client.get(
+                "/files/..%2F..%2F..%2Fetc%2Fpasswd", headers={"x-api-key": "dev-key-001"},
+            )
+        assert result.status_code in (400, 404)
 
-    def test_files_404_for_missing(self) -> None:
-        from fastapi.testclient import TestClient
+    @pytest.mark.usefixtures("db_pools")
+    async def test_demo_key_requires_opt_in_and_a_dev_environment(self, monkeypatch) -> None:
+        from httpx import ASGITransport, AsyncClient
 
         from app.api.main import app
+        from app.core.config import get_settings
 
-        client = TestClient(app)
-        r = client.get("/files/no_such_file.svg", headers={"x-api-key": "dev-key-001"})
-        assert r.status_code == 404
+        settings = get_settings()
+        headers = {"x-api-key": "dev-key-001"}
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            monkeypatch.setattr(settings, "app_env", "dev")
+            monkeypatch.setattr(settings, "dev_demo_api_key_enabled", False)
+            assert (await client.get("/files/no_such_file.svg", headers=headers)).status_code == 401
+            monkeypatch.setattr(settings, "dev_demo_api_key_enabled", True)
+            assert (await client.get("/files/no_such_file.svg", headers=headers)).status_code == 404
+            monkeypatch.setattr(settings, "app_env", "production")
+            assert (await client.get("/files/no_such_file.svg", headers=headers)).status_code == 401
