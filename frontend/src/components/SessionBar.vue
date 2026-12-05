@@ -24,7 +24,7 @@ const emit = defineEmits<{
       <input
         :value="sessionId"
         placeholder="demo-001"
-        @input="emit('update:sessionId', ($event.target as HTMLInputElement).value)"
+        @change="emit('update:sessionId', ($event.target as HTMLInputElement).value)"
       />
     </label>
     <label v-if="!member" class="field">
@@ -33,7 +33,7 @@ const emit = defineEmits<{
         :value="apiKey"
         type="password"
         placeholder="dev-key-001"
-        @input="emit('update:apiKey', ($event.target as HTMLInputElement).value)"
+        @change="emit('update:apiKey', ($event.target as HTMLInputElement).value)"
       />
     </label>
     <BaseButton variant="ghost" size="sm" :disabled="running" @click="emit('reset')">

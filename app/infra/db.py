@@ -7,8 +7,8 @@
 """
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 
 import asyncpg
@@ -79,6 +79,21 @@ def ro_pool() -> Pool:
 
 def tenant_reader(role: str) -> Pool | None:
     return _tenant_pools.get(role)
+
+
+@asynccontextmanager
+async def session_turn_lock(thread_id: str) -> AsyncIterator[bool]:
+    """跨 API worker 串行执行同一会话，连接关闭即释放锁。"""
+    # 问数仍需借用连接池；执行锁单独连接，避免持锁等待同一个池。
+    conn = await asyncpg.connect(get_settings().pg_admin_dsn, timeout=5, command_timeout=5)
+    try:
+        acquired = await conn.fetchval(
+            "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
+            f"ask-turn:{thread_id}",
+        )
+        yield acquired
+    finally:
+        await conn.close()
 
 
 @contextmanager

@@ -26,6 +26,7 @@ def test_city_followup_keeps_resolved_month_and_grouping_after_restart(monkeypat
 
     async def scenario() -> None:
         db = await asyncpg.connect(settings.pg_admin_dsn)
+        other_tenant = None
 
         async def add_order(city: str, month: int) -> None:
             await db.execute(
@@ -66,6 +67,21 @@ def test_city_followup_keeps_resolved_month_and_grouping_after_restart(monkeypat
                 assert first["rows"] == [[channel, 1]]
 
             monkeypatch.setattr(ask_service, "_graph", None)
+            # 城市索引已在首轮建立，之后新增的城市尚未入索引。
+            await db.executemany(
+                "INSERT INTO biz.users(name, city, channel_source) VALUES ($1, $2, 'app')",
+                [(channel, "云栖"), (channel, "青屿")],
+            )
+            other_tenant = await db.fetchval(
+                "INSERT INTO iam.tenants(name, reader_role) VALUES ($1, $2) RETURNING id",
+                "测试公司", f"test-city-{channel}",
+            )
+            await db.execute(
+                "INSERT INTO biz.users(tenant_id, name, city, channel_source)"
+                " VALUES ($1, $2, '蓝湾', 'app')",
+                other_tenant, channel,
+            )
+            await add_order("云栖", 3)
             await add_order("上海", 3)
             await add_order("北京", 5)
             async with (
@@ -75,6 +91,20 @@ def test_city_followup_keeps_resolved_month_and_grouping_after_restart(monkeypat
                 followup = await ask(client, "上海呢？", session)
                 assert followup.get("rows") == [[channel, 2]], followup
                 assert "2088年3月上海各渠道的订单量" in followup["summary"]
+                uncached = await ask(client, "云栖呢？", session)
+                assert uncached["rows"] == [[channel, 1]], uncached
+                assert "2088年3月云栖各渠道的订单量" in uncached["summary"]
+                missing = await ask(client, "蓝湾呢？", session)
+                assert missing["sql"] is None
+                assert "未找到" in missing["summary"] and "蓝湾" in missing["summary"]
+                empty = await ask(client, "青屿呢？", session)
+                assert empty["rows"] == []
+                assert "该月没有订单记录" in empty["summary"]
+                total_session = uuid4().hex
+                await ask(client, "2088年3月北京的订单量", total_session)
+                zero = await ask(client, "青屿呢？", total_session)
+                assert zero["rows"] == [[0]]
+                assert "订单量为 0" in zero["summary"]
                 unspecified = await ask(client, "换个指标看看", session)
                 assert not unspecified.get("sql") and not unspecified.get("rows")
                 assert "请指定" in unspecified["summary"]
@@ -87,6 +117,9 @@ def test_city_followup_keeps_resolved_month_and_grouping_after_restart(monkeypat
                 assert "2088年4月上海各渠道的订单量" in explicit["summary"]
         finally:
             await db.execute("DELETE FROM biz.orders WHERE channel=$1", channel)
+            await db.execute("DELETE FROM biz.users WHERE name=$1", channel)
+            if other_tenant is not None:
+                await db.execute("DELETE FROM iam.tenants WHERE id=$1", other_tenant)
             await db.execute(
                 "DELETE FROM iam.service_accounts WHERE name = ANY($1::text[])", accounts,
             )

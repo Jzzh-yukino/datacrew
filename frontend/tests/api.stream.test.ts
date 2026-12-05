@@ -106,7 +106,7 @@ describe('postSse 多分片流', () => {
 
   it('resume 流（/ask/resume）同样收敛', async () => {
     stubChunked([frames('node_done'), frames('node_done', 'result')])
-    const evs = await collect(resumeStream('s1', '实付销售额', 'k'))
+    const evs = await collect(resumeStream('s1', 'clarify-1', '实付销售额', 'k'))
     expect(evs.map((e) => e.event)).toEqual(['node_done', 'node_done', 'result'])
   })
 

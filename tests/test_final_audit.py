@@ -12,6 +12,9 @@
 
 from __future__ import annotations
 
+import json
+from uuid import UUID
+
 import pytest
 
 from app.agents.nodes import schema_curator_node
@@ -28,8 +31,6 @@ class TestJsonableRecursive:
         out = _jsonable([[Decimal("1.5"), 2], {"x": Decimal("3.25")}])
         assert out == [[1.5, 2], {"x": 3.25}]
         # 递归后的结果必须可被 json.dumps（array_agg 场景的崩溃点）
-        import json
-
         json.dumps(out)
 
     def test_nested_datetime_in_dict(self) -> None:
@@ -45,6 +46,19 @@ class TestJsonableRecursive:
         assert _jsonable(None) is None
 
 
+@pytest.mark.usefixtures("db_pools")
+async def test_order_counts_grouped_by_tenant_are_json_serializable() -> None:
+    result = await execute_sql(
+        "SELECT tenant_id, COUNT(*) AS order_count FROM biz.orders GROUP BY tenant_id"
+    )
+    assert result["ok"], result
+    payload = json.loads(json.dumps(result))
+    assert payload["columns"] == ["tenant_id", "order_count"]
+    [(tenant_id, order_count)] = payload["rows"]
+    assert str(UUID(tenant_id)) == tenant_id
+    assert order_count > 0
+
+
 class TestFreshTurnFields:
     """每轮重置覆盖轮内状态，保留跨轮状态。"""
 
@@ -54,7 +68,10 @@ class TestFreshTurnFields:
         # trace 是 operator.add 累积通道（排查询链刻意全量保留），不参与重置；
         # 当前问题、会话和身份由每次 astream 输入提供。
         # last_city_order_count 是最近一次成功分析的条件，供同会话下一轮使用。
-        skip = {"question", "session_id", "api_key_hash", "trace", "last_city_order_count"}
+        skip = {
+            "question", "original_question", "session_id", "api_key_hash",
+            "trace", "last_city_order_count",
+        }
         missing = set(AgentState.__annotations__) - skip - set(_FRESH_TURN_FIELDS)
         assert not missing, f"这些字段每轮开始会被上一轮污染: {missing}"
 
@@ -146,6 +163,16 @@ class TestExecuteSqlBroadCatch:
 class TestFilesAuth:
     """本地图表仅供显式启用的演示账号读取。"""
 
+    def test_first_install_disables_demo_key(self, monkeypatch) -> None:
+        from pathlib import Path
+
+        from app.core.config import Settings
+
+        monkeypatch.delenv("DEV_DEMO_API_KEY_ENABLED", raising=False)
+        template = Path(__file__).resolve().parents[1] / ".env.example"
+        enabled = Settings(_env_file=template).dev_demo_api_key_enabled
+        assert not enabled
+
     def test_files_requires_api_key(self) -> None:
         from fastapi.testclient import TestClient
 
@@ -172,7 +199,9 @@ class TestFilesAuth:
         assert result.status_code in (400, 404)
 
     @pytest.mark.usefixtures("db_pools")
-    async def test_demo_key_requires_opt_in_and_a_dev_environment(self, monkeypatch) -> None:
+    async def test_demo_key_requires_opt_in_and_a_dev_environment(
+        self, monkeypatch, tmp_path,
+    ) -> None:
         from httpx import ASGITransport, AsyncClient
 
         from app.api.main import app
@@ -180,11 +209,14 @@ class TestFilesAuth:
 
         settings = get_settings()
         headers = {"x-api-key": "dev-key-001"}
+        monkeypatch.setattr(settings, "storage_local_root", str(tmp_path))
+        (tmp_path / "demo.txt").write_text("demo", encoding="utf-8")
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             monkeypatch.setattr(settings, "app_env", "dev")
             monkeypatch.setattr(settings, "dev_demo_api_key_enabled", False)
-            assert (await client.get("/files/no_such_file.svg", headers=headers)).status_code == 401
+            assert (await client.get("/files/demo.txt", headers=headers)).status_code == 401
             monkeypatch.setattr(settings, "dev_demo_api_key_enabled", True)
-            assert (await client.get("/files/no_such_file.svg", headers=headers)).status_code == 404
+            response = await client.get("/files/demo.txt", headers=headers)
+            assert response.status_code == 200 and response.text == "demo"
             monkeypatch.setattr(settings, "app_env", "production")
-            assert (await client.get("/files/no_such_file.svg", headers=headers)).status_code == 401
+            assert (await client.get("/files/demo.txt", headers=headers)).status_code == 401

@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import sys
 from pathlib import Path
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -50,8 +51,8 @@ async def _collect(agen) -> list[dict]:
 
 
 async def run_scenario(idx: int, sc: dict[str, str]) -> dict:
-    sid = f"pref-probe-{idx}"
-    fresh_sid = f"pref-probe-{idx}-fresh"
+    sid = f"pref-probe-{idx}-{uuid4().hex}"
+    fresh_sid = f"{sid}-fresh"
     await forget_preferences(sid)
     await forget_preferences(fresh_sid)
 
@@ -62,7 +63,7 @@ async def run_scenario(idx: int, sc: dict[str, str]) -> dict:
         return {"id": idx, "question": sc["question"], "hit": False,
                 "reason": "第 1 轮未触发澄清（场景本身失效）"}
 
-    events2 = await _collect(resume(sid, sc["choice"]))
+    events2 = await _collect(resume(sid, sc["choice"], card_id=clarification["card_id"]))
     if not any(e["event"] == "result" for e in events2):
         return {"id": idx, "question": sc["question"], "hit": False,
                 "reason": "澄清后未产出结果"}

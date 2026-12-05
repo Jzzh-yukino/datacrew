@@ -7,6 +7,8 @@ from uuid import UUID
 
 import psycopg
 from celery import Celery
+from celery.exceptions import Reject
+from kombu.exceptions import OperationalError as BrokerUnavailable
 from psycopg.rows import dict_row
 
 from app.core.config import get_settings
@@ -22,7 +24,7 @@ celery_app.conf.update(
 )
 
 _TRANSIENT_ERRORS = (psycopg.OperationalError, psycopg.errors.SerializationFailure)
-_PENDING = "status IN ('queued', 'running', 'retrying')"
+_PENDING = "r.status IN ('queued', 'running', 'retrying')"
 
 
 def _render_report(snapshot: dict[str, Any]) -> str:
@@ -69,7 +71,7 @@ def _connect():
     )
 
 
-def _process_report(report_id: UUID) -> None:
+def _process_report(report_id: UUID, generation: int) -> None:
     with _connect() as db:
         locked = db.execute(
             "SELECT pg_try_advisory_lock(hashtextextended(%s, 0)) AS locked",
@@ -78,13 +80,13 @@ def _process_report(report_id: UUID) -> None:
         if not locked["locked"]:
             return
         job = db.execute(
-            """
+            f"""
             SELECT r.snapshot, r.member_id, r.tenant_id, m.active
             FROM mem.report_exports r
             JOIN iam.members m ON m.id=r.member_id AND m.tenant_id=r.tenant_id
-            WHERE r.id=%s AND r.status IN ('queued', 'running', 'retrying')
+            WHERE r.id=%s AND r.generation=%s AND {_PENDING}
             """,
-            (report_id,),
+            (report_id, generation),
         ).fetchone()
         if job is None:
             return
@@ -109,29 +111,60 @@ def _process_report(report_id: UUID) -> None:
                 )
 
 
-def _record_status(report_id: UUID, status: str) -> None:
+def _record_status(report_id: UUID, generation: int, status: str) -> None:
+    with _connect() as db, db.transaction():
+        db.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"report:{report_id}",),
+        )
+        db.execute(
+            f"""
+            UPDATE mem.report_exports r
+            SET status=CASE WHEN m.active THEN %s ELSE 'revoked' END
+            FROM iam.members m
+            WHERE r.id=%s AND r.generation=%s AND {_PENDING}
+              AND r.member_id=m.id AND r.tenant_id=m.tenant_id
+            """,
+            (status, report_id, generation),
+        )
+
+
+@celery_app.task(bind=True, max_retries=None, acks_late=True, reject_on_worker_lost=True)
+def settle_report_failure(self, report_id: str, generation: int) -> None:
     try:
-        with _connect() as db:
-            db.execute(
-                f"UPDATE mem.report_exports SET status=%s WHERE id=%s AND {_PENDING}",
-                (status, report_id),
-            )
+        _record_status(UUID(report_id), generation, "failed")
+    except _TRANSIENT_ERRORS as exc:
+        try:
+            raise self.retry(exc=exc, countdown=2) from exc
+        except Reject as publish_error:
+            raise Reject(publish_error.reason, requeue=True) from publish_error
+
+
+def _finish_failure(report_id: UUID, generation: int) -> None:
+    try:
+        _record_status(report_id, generation, "failed")
     except _TRANSIENT_ERRORS:
-        # 状态库也不可达时，Celery 仍按当前次数重试。
-        pass
+        try:
+            settle_report_failure.apply_async((str(report_id), generation), countdown=2)
+        except BrokerUnavailable as exc:
+            raise Reject(exc, requeue=True) from exc
 
 
 @celery_app.task(bind=True, max_retries=3, acks_late=True, reject_on_worker_lost=True)
-def generate_report(self, report_id: str) -> None:
+def generate_report(self, report_id: str, generation: int = 0) -> None:
+    if generation == 0:
+        return  # 迁移已重新投递旧版消息对应的报告。
     job_id = UUID(report_id)
     try:
-        _process_report(job_id)
+        _process_report(job_id, generation)
     except _TRANSIENT_ERRORS as exc:
-        retry = self.request.retries < self.max_retries
-        _record_status(job_id, "retrying" if retry else "failed")
-        if retry:
+        if self.request.retries < self.max_retries:
+            try:
+                _record_status(job_id, generation, "retrying")
+            except _TRANSIENT_ERRORS:
+                pass
             raise self.retry(exc=exc, countdown=2 ** self.request.retries) from exc
+        _finish_failure(job_id, generation)
         raise
     except Exception:
-        _record_status(job_id, "failed")
+        _finish_failure(job_id, generation)
         raise

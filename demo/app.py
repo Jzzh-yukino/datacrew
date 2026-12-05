@@ -1,8 +1,9 @@
 """DataCrew 问数 Demo（Streamlit）。
 
-对着 API 的 SSE 流做前端渲染，覆盖两类人机交互：
+对着 API 的 SSE 流渲染人机交互：
 - 澄清（clarification）：口径歧义时 Agent 追问，用户回答后 /ask/resume 恢复
 - 审批（approval）：大表无过滤查询被安全闸挂起，人工批准/拒绝后恢复
+- 确认口径（metric_confirmation）：审阅草案后确认或拒绝
 
 设计说明：
 - 事件流是"扁平 dict"（event/node/latency_ms/detail），没有 data 包装层；
@@ -30,11 +31,25 @@ with st.sidebar:
     st.divider()
     st.caption("LLM_MODE=mock 下：规则假模型，用于无 Key 演示交互链路")
 
-# ---------------- 会话状态 ----------------
-if "pending" not in st.session_state:
-    st.session_state.pending = None  # 待回答的中断 payload
-if "trace" not in st.session_state:
-    st.session_state.trace = []      # 节点执行轨迹（跨 rerun 保留）
+headers = {"X-API-Key": api_key}
+
+
+def load_pending() -> None:
+    try:
+        response = httpx.get(
+            f"{api_base}/ask/pending", params={"session_id": session_id},
+            headers=headers, timeout=5,
+        )
+        response.raise_for_status()
+        st.session_state.pending = response.json()
+    except httpx.HTTPError:
+        st.caption("暂时无法读取待确认事项")
+
+
+connection = (api_base, api_key, session_id)
+if st.session_state.get("connection") != connection:
+    st.session_state.update(connection=connection, pending=None, result=None, trace=[])
+    load_pending()
 
 
 def consume_sse(resp: httpx.Response) -> list[dict]:
@@ -57,7 +72,7 @@ def render_events(events: list[dict]) -> None:
             st.session_state.result = ev
         elif kind == "error":
             st.session_state.result = ev
-        elif kind in ("clarification", "approval"):
+        elif kind in ("clarification", "approval", "metric_confirmation"):
             st.session_state.pending = ev
         else:
             st.session_state.trace.append(ev)
@@ -70,7 +85,7 @@ def run_ask(question: str) -> None:
             "POST",
             f"{api_base}/ask",
             json={"question": question, "session_id": session_id},
-            headers={"X-API-Key": api_key},
+            headers=headers,
         ) as resp:
             if resp.status_code != 200:
                 st.error(f"API 返回 {resp.status_code}: {resp.read().decode()[:200]}")
@@ -78,20 +93,48 @@ def run_ask(question: str) -> None:
             render_events(consume_sse(resp))
 
 
-def run_resume(value) -> None:
-    """POST /ask/resume，value 是澄清回答（str）或审批决定（dict）。"""
-    st.session_state.pending = None
+def run_resume(card_id: str, value) -> None:
+    """将当前卡片编号与决定一起提交。"""
     with httpx.Client(timeout=60.0) as client:
         with client.stream(
             "POST",
             f"{api_base}/ask/resume",
-            json={"session_id": session_id, "value": value},
-            headers={"X-API-Key": api_key},
+            json={"session_id": session_id, "card_id": card_id, "value": value},
+            headers=headers,
         ) as resp:
+            if resp.status_code == 409:
+                load_pending()
+                st.warning("待确认事项已结束或已变更，请核对当前事项。")
+                return
             if resp.status_code != 200:
                 st.error(f"API 返回 {resp.status_code}: {resp.read().decode()[:200]}")
                 return
-            render_events(consume_sse(resp))
+            events = consume_sse(resp)
+    st.session_state.pending = None
+    render_events(events)
+    if any(event.get("code") == "stale_card" for event in events):
+        load_pending()
+    st.rerun()
+
+
+def discard_pending(card_id: str) -> None:
+    try:
+        response = httpx.post(
+            f"{api_base}/ask/discard", json={"session_id": session_id, "card_id": card_id},
+            headers=headers, timeout=5,
+        )
+        if response.status_code == 409:
+            load_pending()
+            st.warning("待确认事项已结束或已变更，请核对当前事项。")
+            return
+        response.raise_for_status()
+    except httpx.HTTPError:
+        st.error("暂时无法放弃这轮问数，请重试。")
+        return
+    st.session_state.pending = None
+    st.session_state.trace = []
+    st.session_state.result = None
+    st.rerun()
 
 
 # ---------------- 主界面 ----------------
@@ -105,12 +148,12 @@ examples = [
 ]
 cols = st.columns(3)
 for col, (label, q) in zip(cols, examples, strict=True):
-    if col.button(label):
+    if col.button(label, disabled=bool(st.session_state.pending)):
         st.session_state.trace = []
         st.session_state.result = None
         run_ask(q)
 
-question = st.chat_input("输入你的数据问题…")
+question = st.chat_input("输入你的数据问题…", disabled=bool(st.session_state.pending))
 if question:
     st.session_state.trace = []
     st.session_state.result = None
@@ -134,28 +177,41 @@ if st.session_state.trace:
                 else:
                     st.text(f"{k}: {v}")
 
-# 人机交互：澄清 / 审批
+# 人机交互
 if st.session_state.pending:
     ev = st.session_state.pending
+    card_id = ev["card_id"]
+    st.write(ev["original_question"])
     if ev.get("event") == "clarification":
         st.warning(f"🤔 Agent 需要澄清：{ev.get('question', '')}")
         options = ev.get("options") or []
         if options:
-            choice = st.radio("选择一个口径", options)
-            if st.button("提交回答", type="primary"):
-                run_resume(choice)
+            choice = st.radio("选择一个口径", options, key=f"{card_id}-choice")
+            if st.button("提交回答", type="primary", key=f"{card_id}-submit"):
+                run_resume(card_id, choice)
         else:
-            answer = st.text_input("你的回答")
-            if st.button("提交回答", type="primary") and answer:
-                run_resume(answer)
+            answer = st.text_input("你的回答", key=f"{card_id}-answer")
+            if st.button("提交回答", type="primary", key=f"{card_id}-submit") and answer:
+                run_resume(card_id, answer)
     elif ev.get("event") == "approval":
         st.warning(f"⚠️ 该查询需要人工审批：{ev.get('reason', '')}")
         st.code(ev.get("sql", ""), language="sql")
         c1, c2 = st.columns(2)
-        if c1.button("✅ 批准执行", type="primary"):
-            run_resume({"approved": True})
-        if c2.button("❌ 拒绝"):
-            run_resume({"approved": False})
+        if c1.button("✅ 批准执行", type="primary", key=f"{card_id}-approve"):
+            run_resume(card_id, {"approved": True})
+        if c2.button("❌ 拒绝", key=f"{card_id}-reject"):
+            run_resume(card_id, {"approved": False})
+    elif ev.get("event") == "metric_confirmation":
+        draft = ev["draft"]
+        st.json(draft["definition"], expanded=True)
+        decision = {key: draft[key] for key in ("draft_id", "version", "definition_digest")}
+        c1, c2 = st.columns(2)
+        if c1.button("确认并查询", type="primary", key=f"{card_id}-approve"):
+            run_resume(card_id, {**decision, "approved": True})
+        if c2.button("拒绝", key=f"{card_id}-reject"):
+            run_resume(card_id, {**decision, "approved": False})
+    if st.button("放弃这轮问数", key=f"{card_id}-discard"):
+        discard_pending(card_id)
 
 # 最终结果
 if st.session_state.get("result"):

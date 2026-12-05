@@ -27,16 +27,22 @@ describe('askReducer', () => {
 
   it('澄清事件进入 clarifying 并带出问题与选项', () => {
     let s = askReducer(initialState, { type: 'start', question: 'q' })
-    s = askReducer(s, { type: 'event', ev: { event: 'clarification', type: 'clarification', question: '哪个口径？', options: ['实付', 'GMV'] } })
+    s = askReducer(s, { type: 'event', ev: {
+      event: 'clarification', type: 'clarification', question: '哪个口径？', options: ['实付', 'GMV'],
+      card_id: 'clarify-1', original_question: 'q',
+    } })
     expect(s.phase).toBe('clarifying')
-    expect(s.clarification?.options).toEqual(['实付', 'GMV'])
+    expect(s.pending).toMatchObject({ options: ['实付', 'GMV'] })
   })
 
   it('审批事件进入 approving 并带出 SQL', () => {
     let s = askReducer(initialState, { type: 'start', question: 'q' })
-    s = askReducer(s, { type: 'event', ev: { event: 'approval', type: 'approval', reason: '大表无过滤', sql: 'SELECT COUNT(*) FROM biz.traffic_logs' } })
+    s = askReducer(s, { type: 'event', ev: {
+      event: 'approval', type: 'approval', reason: '大表无过滤', sql: 'SELECT COUNT(*) FROM biz.traffic_logs',
+      card_id: 'approval-1', original_question: 'q',
+    } })
     expect(s.phase).toBe('approving')
-    expect(s.approval?.sql).toContain('traffic_logs')
+    expect(s.pending).toMatchObject({ sql: expect.stringContaining('traffic_logs') })
   })
 
   it('error 事件进入 error 并保留消息（后端 error_type 文案透传）', () => {

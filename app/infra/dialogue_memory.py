@@ -21,8 +21,6 @@ import hashlib
 import json
 import re
 import uuid
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from typing import Any
 
 from app.core.config import get_settings
@@ -355,40 +353,3 @@ async def forget_dialogue_memory(session_id: str, api_key_hash: str) -> None:
             )
     except Exception:
         pass
-
-
-_RELEASE_LUA = """
-if redis.call('get', KEYS[1]) == ARGV[1] then
-  return redis.call('del', KEYS[1])
-end
-return 0
-"""
-
-
-@asynccontextmanager
-async def dialogue_lock(
-    session_id: str, api_key_hash: str
-) -> AsyncIterator[bool]:
-    """同 session 串行锁；Redis 故障时 fail-open，不阻塞问数。"""
-    if not _enabled():
-        yield True
-        return
-    key = f"datacrew:dialogue:lock:{api_key_hash}:{session_id}"
-    token = uuid.uuid4().hex
-    try:
-        ok = await get_redis().set(
-            key, token, nx=True, ex=max(30, int(get_settings().dialogue_memory_lock_ttl_s))
-        )
-    except Exception:
-        yield True
-        return
-    if not ok:
-        yield False
-        return
-    try:
-        yield True
-    finally:
-        try:
-            await get_redis().eval(_RELEASE_LUA, 1, key, token)
-        except Exception:
-            pass

@@ -356,6 +356,9 @@ async def schema_curator_node(state: AgentState) -> dict[str, Any]:
 
     # 1. 检索 schema（关键词匹配 + 维度值索引；表数少时全量注入，见 schema_search）
     schema_context = await search_schema(question, top_k=5)
+    inherited_city = state.get("inherited_city")
+    if inherited_city:
+        schema_context["matched_values"][inherited_city] = [["users", "city"]]
 
     # 1.5 记忆检索（长期记忆读路径，降级为空 dict）：本会话已确认过的口径偏好。
     # 刻意**不**把偏好拼进提示词——真实模型看到"用户偏好 X"可能直接返回
@@ -364,7 +367,10 @@ async def schema_curator_node(state: AgentState) -> dict[str, Any]:
     session_id = state.get("session_id") or ""
     prefs = await load_preferences(session_id)
     scope = state.get("api_key_hash")
-    session_metric = await load_session_metric(scope, session_id, question) if scope else None
+    session_metric = (
+        await load_session_metric(scope, session_id, question) if scope and not inherited_city
+        else None
+    )
     if session_metric:
         schema_context["session_metric"] = session_metric
 
@@ -420,18 +426,25 @@ async def schema_curator_node(state: AgentState) -> dict[str, Any]:
     ):
         cache_key = _city_order_count_cache_key(state, schema_context, plan)
         cached_sql = sql_cache.get(cache_key) if cache_key is not None else None
-        if cached_sql is not None:
+        if cached_sql is not None or inherited_city:
+            if cached_sql is not None:
+                schema_context["cached_city_order_count"] = {"key": cache_key, "sql": cached_sql}
             return {
-                "schema_context": {
-                    **schema_context,
-                    "cached_city_order_count": {"key": cache_key, "sql": cached_sql},
-                },
+                "schema_context": schema_context,
                 "ambiguity": None,
                 "clarified_answer": None,
                 "data_as_of": as_of,
                 "status": "running",
-                "trace": [_step("schema_curator", started, sql_cache_hit=True)],
+                "trace": [_step("schema_curator", started, sql_cache_hit=cached_sql is not None)],
             }
+    if inherited_city:
+        message = "暂时无法按上一轮的统计口径查询，请稍后重试。"
+        return {
+            "refusal": message,
+            "insight": {"summary": message},
+            "status": "done",
+            "trace": [_step("schema_curator", started, refused="city_followup_plan")],
+        }
 
     # 2. LLM 分析歧义（已有澄清回答时把回答并入问题，消除歧义）
     analysis_question = question
@@ -724,6 +737,12 @@ async def executor_node(state: AgentState) -> dict[str, Any]:
     if not result.get("ok"):
         if cache_key is not None and origin == "controlled_cache":
             sql_cache.discard(cache_key)
+        if state.get("inherited_city"):
+            return {
+                "status": "failed",
+                "error": "暂时无法查询该城市的订单量，请稍后重试。",
+                "trace": [_step("executor", started, error=result.get("error_type"))],
+            }
         retry_count = state.get("retry_count", 0)
         if retry_count >= MAX_RETRIES:
             return {
@@ -777,15 +796,29 @@ async def insight_writer_node(state: AgentState) -> dict[str, Any]:
     """把查询结果写成业务结论。"""
     started = time.perf_counter()
     result = state.get("sql_result") or {}
-    rows = result.get("rows", [])[:10]  # 最多喂 10 行，控制 token
-    result_ctx = _fmt_rows_for_llm(result.get("columns"), rows)
-
-    # 结论是自由文本，不走 JSON 解析（与 SQLGenerator 的 JSON 输出不同）
-    chat_fn = get_chat_fn()
-    summary = await chat_fn([
-        {"role": "system", "content": render(INSIGHT_WRITER_SYSTEM, result_context=result_ctx)},
-        {"role": "user", "content": f"问题：{state['question']}"},
-    ])
+    rows = result.get("rows", [])
+    plan = None
+    if result.get("ok") and state.get("sql_origin") in ("controlled_compiler", "controlled_cache"):
+        plan = plan_city_order_count(
+            state["question"], state["schema_context"], state.get("data_as_of"),
+        )
+    focus = plan.focus() if plan else None
+    if plan and focus and state.get("inherited_city"):
+        query = city_order_count_question(plan.city, focus)
+        if not rows:
+            result_text = "该月没有订单记录。" if plan.month_range else "没有订单记录。"
+        elif plan.group_by_channel:
+            result_text = f"返回 {len(rows)} 个渠道的订单量，详见数据表。"
+        else:
+            result_text = f"订单量为 {rows[0][0]}。"
+        summary = f"本次查询：{query}。\n\n{result_text}"
+    else:
+        result_ctx = _fmt_rows_for_llm(result.get("columns"), rows[:10])
+        chat_fn = get_chat_fn()
+        summary = await chat_fn([
+            {"role": "system", "content": render(INSIGHT_WRITER_SYSTEM, result_context=result_ctx)},
+            {"role": "user", "content": f"问题：{state['question']}"},
+        ])
 
     # 图表降级策略：有结果就尝试出图；任何一步不满足条件（无数字列/超量/
     # 存储故障）都只跳过图表，绝不让图表失败炸掉整条问数链路——
@@ -798,17 +831,6 @@ async def insight_writer_node(state: AgentState) -> dict[str, Any]:
         chart_url, chart_note = await _maybe_chart(result, state["question"], owner)
     except Exception as e:  # 兜底：图表是增强不是依赖
         chart_note = f"chart skipped: {type(e).__name__}"
-
-    focus = None
-    if result.get("ok") and state.get("sql_origin") in ("controlled_compiler", "controlled_cache"):
-        plan = plan_city_order_count(
-            state["question"], state["schema_context"], state.get("data_as_of"),
-        )
-        if plan is not None:
-            focus = plan.focus()
-            if state.get("inherited_city_context"):
-                query = city_order_count_question(plan.city, focus)
-                summary = f"本次查询：{query}。\n\n{summary}"
 
     insight = {"summary": summary.strip(), "row_count": result.get("row_count")}
     if chart_url:

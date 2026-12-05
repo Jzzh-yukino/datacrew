@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import {
-  ApiError, downloadReportExport, listReportExports, submitAnalysisExport,
+  ApiError, downloadReportExport, listReportExports, retryReportExport, submitAnalysisExport,
   type AnalysisSelection, type MemberCredential, type ReportExport,
 } from '@/services/api'
 
@@ -10,9 +10,11 @@ const props = defineProps<{
   selection: AnalysisSelection | null
 }>()
 const reports = ref<ReportExport[]>([])
+const nextCursor = ref<string | null>(null)
 const busy = ref(false)
 const error = ref('')
 const statusLabel: Record<ReportExport['status'], string> = {
+  pending_dispatch: '已受理，等待投递',
   queued: '排队中',
   running: '生成中',
   retrying: '等待重试',
@@ -36,7 +38,22 @@ async function perform(action: () => Promise<void>) {
 }
 
 function refresh() {
-  return perform(async () => { reports.value = await listReportExports(props.member) })
+  return perform(async () => {
+    const page = await listReportExports(props.member)
+    reports.value = page.reports
+    nextCursor.value = page.nextCursor
+  })
+}
+
+function loadOlder() {
+  const before = nextCursor.value
+  if (!before) return
+  return perform(async () => {
+    const page = await listReportExports(props.member, before)
+    const loaded = new Set(reports.value.map(report => report.id))
+    reports.value = [...reports.value, ...page.reports.filter(report => !loaded.has(report.id))]
+    nextCursor.value = page.nextCursor
+  })
 }
 
 function submit() {
@@ -57,6 +74,13 @@ function download(report: ReportExport) {
     link.download = `datacrew-${report.id}.html`
     link.click()
     window.setTimeout(() => URL.revokeObjectURL(url), 0)
+  })
+}
+
+function retry(report: ReportExport) {
+  return perform(async () => {
+    const updated = await retryReportExport(report.id, props.member)
+    reports.value = reports.value.map(item => item.id === updated.id ? updated : item)
   })
 }
 
@@ -83,8 +107,12 @@ onMounted(refresh)
         <span>{{ statusLabel[report.status] }}</span>
         <button v-if="report.status === 'ready'" type="button" class="btn btn-ghost btn-sm"
           :disabled="busy" @click="download(report)">下载 HTML</button>
+        <button v-if="report.status === 'failed'" type="button" class="btn btn-ghost btn-sm"
+          :disabled="busy" @click="retry(report)">重试这份报告</button>
       </li>
     </ul>
+    <button v-if="nextCursor" type="button" class="btn btn-ghost btn-sm"
+      :disabled="busy" @click="loadOlder">加载更早报告</button>
   </section>
 </template>
 

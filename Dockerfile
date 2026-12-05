@@ -16,6 +16,11 @@ WORKDIR /srv
 COPY pyproject.toml ./
 RUN pip install --no-cache-dir .
 
+# Psycopg 的 Python 实现需要 libpq，供报告 Worker 和问数 checkpoint 使用。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libpq5 \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY app ./app
 COPY eval ./eval
 

@@ -4,7 +4,7 @@
 import { nextTick, ref, watch } from 'vue'
 import BaseButton from './base/BaseButton.vue'
 
-const props = defineProps<{ disabled: boolean }>()
+const props = defineProps<{ disabled: boolean; busy?: boolean }>()
 const emit = defineEmits<{ (e: 'submit', v: string): void }>()
 const question = ref('')
 const ta = ref<HTMLTextAreaElement | null>(null)
@@ -41,8 +41,8 @@ function submit() {
         placeholder="用自然语言提问业务指标，例如：上个月各渠道实付销售额是多少"
         @keydown.enter.exact.prevent="submit"
       />
-      <BaseButton variant="primary" :disabled="disabled || !question.trim()" :loading="disabled" @click="submit">
-        {{ disabled ? '执行中' : '提问' }}
+      <BaseButton variant="primary" :disabled="disabled || !question.trim()" :loading="busy" @click="submit">
+        {{ busy ? '执行中' : '提问' }}
       </BaseButton>
     </div>
     <div class="examples">

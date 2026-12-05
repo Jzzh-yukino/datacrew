@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 // 组件测试：只测"展示契约"——组件的渲染规则是产品行为的一部分
 // （时间线的重试徽标、Markdown 消毒、结果卡标签页），值得单测锁死。
-import { mount } from '@vue/test-utils'
-import { describe, expect, it } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import { describe, expect, it, vi } from 'vitest'
 import EventTimeline from '@/components/EventTimeline.vue'
 import MarkdownBlock from '@/components/MarkdownBlock.vue'
+import ReportExports from '@/components/ReportExports.vue'
 import ResultCard from '@/components/ResultCard.vue'
 import type { ResultEvent } from '@/types/events'
 
@@ -17,6 +18,38 @@ const baseResult: ResultEvent = {
   row_count: 2,
   chart_url: '/files/charts/x.svg',
 }
+
+describe('ReportExports', () => {
+  it('加载更早报告时保留已展示的列表，最后一页隐藏入口', async () => {
+    const fetchReports = vi.fn()
+      .mockResolvedValueOnce(Response.json(
+        [{ id: 'latest', question: '本月报告', status: 'ready' }],
+        { headers: { 'X-Next-Cursor': 'latest' } },
+      ))
+      .mockResolvedValueOnce(Response.json(
+        [{ id: 'older', question: '上月报告', status: 'ready' }],
+      ))
+    vi.stubGlobal('fetch', fetchReports)
+    const wrapper = mount(ReportExports, {
+      props: { member: { accessToken: 'test-token' }, selection: null },
+    })
+    try {
+      await flushPromises()
+      const nextButton = wrapper.findAll('button').find(button => button.text() === '加载更早报告')
+      expect(nextButton).toBeDefined()
+      await nextButton!.trigger('click')
+      await flushPromises()
+      expect(fetchReports).toHaveBeenNthCalledWith(2, '/reports?before=latest', expect.any(Object))
+      expect(wrapper.findAll('li span:first-child').map(item => item.text())).toEqual([
+        '本月报告', '上月报告',
+      ])
+      expect(wrapper.text()).not.toContain('加载更早报告')
+    } finally {
+      wrapper.unmount()
+      vi.unstubAllGlobals()
+    }
+  })
+})
 
 describe('EventTimeline', () => {
   it('空时间线不渲染（没有节点事件时不该占位）', () => {

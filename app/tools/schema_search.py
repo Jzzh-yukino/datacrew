@@ -30,6 +30,7 @@ from uuid import UUID
 
 import asyncpg
 
+from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.infra.cache import cache_get, cache_set
 from app.infra.db import ro_pool
@@ -128,6 +129,15 @@ async def load_dimension_index(use_cache: bool = True) -> dict[str, list[list[st
     _l1_dim = (tenant, time.monotonic() + _L1_TTL_S, index)
     log.info("dim_index.built", extra={"context": {"values": len(index)}})
     return index
+
+
+async def city_exists(city: str) -> bool:
+    """精确核实当前公司数据中是否有该城市。"""
+    return await ro_pool().fetchval(
+        "SELECT EXISTS (SELECT 1 FROM biz.users WHERE city = $1)",
+        city,
+        timeout=get_settings().sql_timeout_ms / 1000,
+    )
 
 
 def match_dimension_values(

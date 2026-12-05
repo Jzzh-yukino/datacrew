@@ -79,7 +79,6 @@ class Settings(BaseSettings):
     dialogue_memory_ttl_s: int = 1800          # Redis 滑动 TTL 30 分钟
     dialogue_memory_max_turns: int = 5         # 只保留最近 5 轮摘要
     dialogue_memory_pg_fallback: bool = True   # Redis miss 时回查 mem.dialogue_summaries
-    dialogue_memory_lock_ttl_s: int = 120      # 同 session 串行锁，防交错写 focus
 
     # ---- 可观测（Langfuse，留空则降级为本地日志）----
     langfuse_public_key: str = ""

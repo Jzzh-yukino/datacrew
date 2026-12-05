@@ -79,11 +79,12 @@ class CityOrderCountFocus(TypedDict):
 class AgentState(TypedDict, total=False):
     # ---- 输入 ----
     question: str
+    original_question: str
     session_id: str
     api_key_hash: str
     clarified_answer: str | None   # 用户对澄清问题的回答（resume 时注入）
     dialogue_context: dict[str, Any] | None  # 应用层注入的短期记忆，只读
-    inherited_city_context: bool | None
+    inherited_city: str | None       # 追问中通过当前公司数据核实的城市
 
     # ---- SchemaCurator 产物 ----
     schema_context: dict[str, Any]     # {"tables": [...], "metrics": [...]}

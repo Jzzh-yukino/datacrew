@@ -13,6 +13,7 @@ from __future__ import annotations
 import time
 from datetime import date, datetime
 from decimal import Decimal
+from uuid import UUID
 
 import asyncpg
 
@@ -34,6 +35,8 @@ def _jsonable(value: object) -> object:
     """
     if isinstance(value, Decimal):
         return float(value)
+    if isinstance(value, UUID):
+        return str(value)
     if isinstance(value, (datetime, date)):
         return value.isoformat()
     if isinstance(value, dict):

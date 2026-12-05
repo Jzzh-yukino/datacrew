@@ -316,7 +316,13 @@ async def _check_service_accounts(client: AsyncClient, city: str, emails: list[s
             headers=headers[1],
         )
         assert "event: clarification" in pending.text
-        decision = {"session_id": session, "value": "实付销售额"}
+        recovered = await client.get(
+            "/ask/pending", params={"session_id": session}, headers=headers[2],
+        )
+        assert recovered.status_code == 200 and recovered.json()["event"] == "clarification"
+        decision = {
+            "session_id": session, "card_id": recovered.json()["card_id"], "value": "实付销售额",
+        }
         denied = await client.post("/ask/resume", json=decision, headers=headers[0])
         assert denied.status_code == 409
         await revoke_key(roles[1], names[1], keys[1])

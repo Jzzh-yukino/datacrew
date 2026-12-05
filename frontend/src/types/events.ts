@@ -8,14 +8,19 @@ export interface NodeDoneEvent {
   detail?: Record<string, unknown>
 }
 
-export interface ClarificationEvent {
+interface PendingCard {
+  card_id: string
+  original_question: string
+}
+
+export interface ClarificationEvent extends PendingCard {
   event: 'clarification'
   type: 'clarification'
   question: string
   options: string[]
 }
 
-export interface ApprovalEvent {
+export interface ApprovalEvent extends PendingCard {
   event: 'approval'
   type: 'approval'
   reason: string
@@ -40,7 +45,7 @@ export type MetricDecision = Pick<MetricDraft, 'draft_id' | 'version' | 'definit
   approved: boolean
 }
 
-export interface MetricConfirmationEvent {
+export interface MetricConfirmationEvent extends PendingCard {
   event: 'metric_confirmation'
   type: 'metric_confirmation'
   draft: MetricDraft
@@ -63,13 +68,14 @@ export interface ResultEvent {
 export interface ErrorEvent {
   event: 'error'
   message: string
+  code?: 'stale_card'
 }
+
+export type PendingEvent = ClarificationEvent | ApprovalEvent | MetricConfirmationEvent
 
 export type AskEvent =
   | NodeDoneEvent
-  | ClarificationEvent
-  | ApprovalEvent
-  | MetricConfirmationEvent
+  | PendingEvent
   | ResultEvent
   | ErrorEvent
 

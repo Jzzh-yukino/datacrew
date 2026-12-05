@@ -10,7 +10,6 @@ from app.infra.dialogue_memory import (
     api_key_fingerprint,
     augment_question,
     build_memory_context,
-    dialogue_lock,
     ensure_dialogue_memory_schema,
     extract_candidates,
     extract_filters,
@@ -168,11 +167,14 @@ async def test_ask_injects_unique_channel_and_city(memory_on, monkeypatch):
 
         async def astream(self, value, config, stream_mode):
             self.seen = value
-            yield {"schema_curator": {"trace": [{"node": "schema_curator", "latency_ms": 1}]}}
+            yield "updates", {
+                "schema_curator": {"trace": [{"node": "schema_curator", "latency_ms": 1}]},
+            }
+            yield "checkpoints", {"config": config}
 
         async def aget_state(self, config):
             class _State:
-                tasks = []
+                interrupts = ()
                 values = {
                     "question": self.seen.get("question", ""),
                     "status": "done",
@@ -197,16 +199,6 @@ async def test_ask_injects_unique_channel_and_city(memory_on, monkeypatch):
         await forget_dialogue_memory(SESSION, KEY_HASH)
 
 
-@pytest.mark.usefixtures("db_pools")
-async def test_dialogue_lock_serializes_same_session(memory_on):
-    async with dialogue_lock(SESSION, KEY_HASH) as first:
-        assert first is True
-        async with dialogue_lock(SESSION, KEY_HASH) as second:
-            assert second is False
-    async with dialogue_lock(SESSION, KEY_HASH) as third:
-        assert third is True
-
-
 async def test_memory_disabled_is_noop():
     settings = get_settings()
     old = settings.dialogue_memory_enabled
@@ -214,7 +206,5 @@ async def test_memory_disabled_is_noop():
     try:
         await save_dialogue_memory(SESSION, KEY_HASH, _memory())
         assert await load_dialogue_memory(SESSION, KEY_HASH) is None
-        async with dialogue_lock(SESSION, KEY_HASH) as acquired:
-            assert acquired is True
     finally:
         settings.dialogue_memory_enabled = old

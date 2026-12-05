@@ -15,7 +15,7 @@ function frame(event: string, payload = ''): string {
   return `event: ${event}\ndata: {"event":"${event}"${payload ? ',' + payload : ''}}\n\n`
 }
 const ASK_CHUNKS = [
-  frame('clarification', '"question":"您说的销售额是指 GMV 还是实付销售额？","options":["GMV","实付销售额"]'),
+  frame('clarification', '"card_id":"clarify-1","original_question":"销售额是多少","question":"您说的销售额是指 GMV 还是实付销售额？","options":["GMV","实付销售额"]'),
 ]
 const RESUME_CHUNKS = [
   frame('node_done', '"node":"schema_curator","latency_ms":12'),
@@ -24,11 +24,21 @@ const RESUME_CHUNKS = [
 ]
 
 // 可控后端：健康灯可开关；/ask 与 /ask/resume 按块交付真实帧
-function stubBackend(opts: { healthOk: () => boolean; askChunks?: string[] }) {
+function stubBackend(opts: {
+  healthOk: () => boolean
+  askChunks?: string[]
+  pending?: () => object | null
+  resumeStatus?: number
+}) {
   const enc = new TextEncoder()
   const fetch = vi.fn(async (url: string, _init?: RequestInit) => {
     const u = String(url)
     if (u.endsWith('/health')) return { ok: opts.healthOk() }
+    if (u.includes('/ask/pending?')) return { ok: true, json: async () => opts.pending?.() ?? null }
+    if (u.endsWith('/ask/discard')) return { ok: true, status: 204 }
+    if (u.endsWith('/ask/resume') && opts.resumeStatus === 409) {
+      return { ok: false, status: 409, text: async (): Promise<string> => '待确认事项已结束或已变更' }
+    }
     const chunks = u.endsWith('/ask/resume') ? RESUME_CHUNKS : (opts.askChunks ?? ASK_CHUNKS)
     let i = 0
     return {
@@ -89,6 +99,57 @@ describe('AskView 旅程', () => {
     expect(w.text()).not.toContain('连接中断')
   })
 
+  it('重新打开会话时显示待确认事项，放弃后可继续提问', async () => {
+    const pending = {
+      event: 'clarification', type: 'clarification', card_id: 'pending-1',
+      original_question: '上个月各渠道的销售额是多少',
+      question: '请选择销售额口径', options: ['GMV', '实付销售额'],
+    }
+    const fetch = stubBackend({ healthOk: () => true, pending: () => pending })
+    const w = mount(AskView)
+    try {
+      await vi.waitFor(() => expect(w.text()).toContain(pending.question))
+      expect(w.text()).toContain(pending.original_question)
+      await w.find('textarea').setValue('下一个问题')
+      const submit = w.find<HTMLButtonElement>('.ask-form .cmd button')
+      expect(submit.element.disabled).toBe(true)
+      const discard = w.findAll('button').find((button) => button.text() === '放弃这轮问数')!
+      await discard.trigger('click')
+
+      await vi.waitFor(() => expect(submit.element.disabled).toBe(false))
+      expect(w.find('.clarify').exists()).toBe(false)
+      const sent = fetch.mock.calls.find(([url]) => url.endsWith('/ask/discard'))
+      expect(JSON.parse(String(sent?.[1]?.body)).card_id).toBe(pending.card_id)
+    } finally {
+      w.unmount()
+    }
+  })
+
+  it('拒绝过期审批后显示新的卡片，等待用户重新决定', async () => {
+    let pending = {
+      event: 'approval', type: 'approval', card_id: 'approval-1',
+      original_question: '旧查询', reason: '查询需要审批', sql: 'SELECT 1',
+    }
+    const fetch = stubBackend({ healthOk: () => true, pending: () => pending, resumeStatus: 409 })
+    const w = mount(AskView)
+    try {
+      await vi.waitFor(() => expect(w.text()).toContain('SELECT 1'))
+      pending = { ...pending, card_id: 'approval-2', original_question: '新查询', sql: 'SELECT 2' }
+      const approve = w.findAll('.approval button').find((button) => button.text().includes('批准'))!
+      await approve.trigger('click')
+
+      await vi.waitFor(() => expect(w.text()).toContain('SELECT 2'))
+      expect(w.text()).toContain('待确认事项已结束或已变更')
+      const submissions = fetch.mock.calls.filter(([url]) => url.endsWith('/ask/resume'))
+      expect(submissions).toHaveLength(1)
+      expect(JSON.parse(String(submissions[0][1]?.body))).toMatchObject({
+        card_id: 'approval-1', value: { approved: true },
+      })
+    } finally {
+      w.unmount()
+    }
+  })
+
   it.each([['确认并查询', true], ['拒绝', false]])('口径草案的「%s」回传完整草案凭据', async (label, approved) => {
     const draft = {
       draft_id: 'draft-1', version: 1, definition_digest: 'digest-1',
@@ -99,7 +160,7 @@ describe('AskView 旅程', () => {
     }
     const fetch = stubBackend({
       healthOk: () => true,
-      askChunks: [frame('metric_confirmation', `"type":"metric_confirmation","draft":${JSON.stringify(draft)}`)],
+      askChunks: [frame('metric_confirmation', `"type":"metric_confirmation","card_id":"metric-1","original_question":"新增指标优质订单量","draft":${JSON.stringify(draft)}`)],
     })
     const w = mount(AskView)
     await flushPromises()
@@ -114,9 +175,10 @@ describe('AskView 旅程', () => {
     await vi.waitFor(() => expect(w.text()).toContain('查询完成'))
 
     const sent = fetch.mock.calls.find(([url]) => url.endsWith('/ask/resume'))
-    expect(JSON.parse(String(sent?.[1]?.body)).value).toEqual({
-      draft_id: draft.draft_id, version: draft.version,
-      definition_digest: draft.definition_digest, approved,
+    expect(JSON.parse(String(sent?.[1]?.body))).toMatchObject({
+      card_id: 'metric-1',
+      value: { draft_id: draft.draft_id, version: draft.version,
+        definition_digest: draft.definition_digest, approved },
     })
     expect(w.find('.metric-confirmation').exists()).toBe(false)
     w.unmount()

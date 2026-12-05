@@ -3,6 +3,8 @@
 端点：
     GET  /health          探活（DB/Redis/存储）
     POST /ask             问数（SSE 流式返回节点进度/澄清/审批/结果）
+    GET  /ask/pending     查询当前会话的待确认事项
+    POST /ask/discard     放弃当前会话的待确认事项
     POST /ask/resume      恢复执行（回答澄清 / 审批决定）
 
 安全（与简历叙事对应）：
@@ -14,22 +16,24 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing, asynccontextmanager, suppress
 from typing import Annotated
 from uuid import UUID
 
+from anyio import CancelScope
 from asyncpg import Pool
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import ValidationError
+from starlette.types import Send
 
 from app.agents.state import MetricDecision
 from app.agents.supervisor import close_checkpointer
 from app.api.auth import Principal, PrincipalAuth, ServiceAuth
 from app.api.auth import router as auth_router
 from app.api.reports import router as reports_router
-from app.application.ask_service import ask, resume
+from app.application.ask_service import STALE_CARD, ask, discard_pending, pending_card, resume
 from app.core.config import get_settings
 from app.core.logging import get_logger, setup_logging
 from app.infra.cache import close_redis, token_bucket
@@ -42,6 +46,7 @@ from app.infra.dialogue_memory import (
 )
 from app.infra.memory import ensure_memory_schema
 from app.infra.observability import shutdown as shutdown_observability
+from app.infra.report_dispatcher import dispatch_reports
 from app.infra.sql_cache import sql_cache
 from app.infra.storage import get_storage
 
@@ -65,12 +70,16 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await ensure_dialogue_memory_schema()
     log.info("api.started")
     cache_cleanup = asyncio.create_task(_prune_sql_cache_periodically())
+    report_dispatch = asyncio.create_task(dispatch_reports())
     try:
         yield
     finally:
         cache_cleanup.cancel()
+        report_dispatch.cancel()
         with suppress(asyncio.CancelledError):
             await cache_cleanup
+        with suppress(asyncio.CancelledError):
+            await report_dispatch
         await flush_dialogue_memory()
         await close_pools()
         await close_checkpointer()
@@ -149,6 +158,20 @@ def _sse(event: dict) -> str:
     return f"event: {event['event']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
+class _AskStream(StreamingResponse):
+    def __init__(self, events: AsyncGenerator[str, None]) -> None:
+        super().__init__(events, media_type="text/event-stream")
+        self._events = events
+
+    async def stream_response(self, send: Send) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            # 客户端断开时也要结束图执行并释放会话锁。
+            with CancelScope(shield=True):
+                await self._events.aclose()
+
+
 @app.post("/ask")
 async def ask_endpoint(
     request: Request, identity: Annotated[Principal, Depends(rate_limit)],
@@ -164,37 +187,59 @@ async def ask_endpoint(
 
     pool, scope, session_id = await _ask_identity(identity, session_id)
 
-    async def gen() -> AsyncIterator[str]:
+    async def gen() -> AsyncGenerator[str, None]:
         try:
             with reader_scope(pool):
-                async for event in ask(question, session_id, scope):
-                    yield _sse(event)
+                async with aclosing(ask(question, session_id, scope)) as events:
+                    async for event in events:
+                        yield _sse(event)
         except Exception as e:  # 兜底：任何未预期错误都以 SSE 错误事件返回，不挂断连接
             log.exception("ask.failed")
             yield _sse({"event": "error", "message": str(e)})
 
-    return StreamingResponse(gen(), media_type="text/event-stream")
+    return _AskStream(gen())
+
+
+@app.get("/ask/pending")
+async def get_pending(
+    identity: Annotated[Principal, Depends(rate_limit)], response: Response,
+    session_id: str = "default",
+) -> dict | None:
+    _, scope, session_key = await _ask_identity(identity, session_id)
+    response.headers["Cache-Control"] = "no-store"
+    return await pending_card(session_key, scope)
+
+
+@app.post("/ask/discard", status_code=204)
+async def discard_endpoint(
+    request: Request, identity: Annotated[Principal, Depends(rate_limit)],
+) -> Response:
+    body = await request.json()
+    card_id = body.get("card_id")
+    if not isinstance(card_id, str) or not card_id:
+        raise HTTPException(status_code=400, detail="card_id is required")
+    _, scope, session_id = await _ask_identity(identity, body.get("session_id") or "default")
+    if not await discard_pending(session_id, scope, card_id):
+        raise HTTPException(status_code=409, detail=STALE_CARD)
+    return Response(status_code=204)
 
 
 @app.post("/ask/resume")
 async def resume_endpoint(
     request: Request, identity: Annotated[Principal, Depends(rate_limit)],
 ) -> StreamingResponse:
-    """恢复执行（SSE）。body: {"session_id": "...", "value": "澄清回答" 或 {"approved": true}}"""
+    """按卡片编号恢复澄清、查询审批或口径确认，结果通过 SSE 返回。"""
     body = await request.json()
     session_id = body.get("session_id") or "default"
     if "value" not in body:
         raise HTTPException(status_code=400, detail="value is required")
-    # 最终审查修复：早期不校验 value 与挂起中断的匹配关系——澄清中断收到
-    # {"approved": true} 被当成澄清回答吞掉；对没有挂起中断的 session resume
-    # 也返回 200 + 旧终态。现在先查状态机当前有没有挂起中断、类型对不对。
-    from app.application.ask_service import pending_interrupt
-
+    card_id = body.get("card_id")
+    if not isinstance(card_id, str) or not card_id:
+        raise HTTPException(status_code=400, detail="card_id is required")
     pool, scope, session_id = await _ask_identity(identity, session_id)
-    interrupt = await pending_interrupt(session_id, scope)
-    if interrupt is None:
-        raise HTTPException(status_code=409, detail="没有等待恢复的中断（会话未暂停）")
-    pending = interrupt.value
+    pending = await pending_card(session_id, scope)
+    if pending is None or pending["card_id"] != card_id:
+        raise HTTPException(status_code=409, detail=STALE_CARD)
     value = body["value"]
     if pending["type"] == "metric_confirmation":
         try:
@@ -213,16 +258,19 @@ async def resume_endpoint(
     ):
         raise HTTPException(status_code=400, detail='审批中断需要 {"approved": true/false} 对象')
 
-    async def gen() -> AsyncIterator[str]:
+    async def gen() -> AsyncGenerator[str, None]:
         try:
             with reader_scope(pool):
-                async for event in resume(session_id, value, scope, interrupt_id=interrupt.id):
-                    yield _sse(event)
+                async with aclosing(
+                    resume(session_id, value, scope, card_id=card_id)
+                ) as events:
+                    async for event in events:
+                        yield _sse(event)
         except Exception as e:
             log.exception("resume.failed")
             yield _sse({"event": "error", "message": str(e)})
 
-    return StreamingResponse(gen(), media_type="text/event-stream")
+    return _AskStream(gen())
 
 
 async def _ask_identity(

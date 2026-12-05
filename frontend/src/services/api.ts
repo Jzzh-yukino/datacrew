@@ -3,7 +3,7 @@
 // 界面可直接改（localStorage 持久化），不需要重新构建。
 // 图表经 fetch 拿 blob，因为 <img src> 带不了自定义头。
 import { createSseParser, type SseFrame } from './sse'
-import type { AskEvent, MetricDecision } from '@/types/events'
+import type { AskEvent, MetricDecision, PendingEvent } from '@/types/events'
 
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
@@ -22,7 +22,12 @@ export type AnalysisSelection = { session_id: string; analysis_id: string }
 export type ReportExport = {
   id: string
   question: string
-  status: 'queued' | 'running' | 'retrying' | 'ready' | 'failed' | 'revoked'
+  status: 'pending_dispatch' | 'queued' | 'running' | 'retrying' | 'ready' | 'failed' | 'revoked'
+}
+
+type ReportPage = {
+  reports: ReportExport[]
+  nextCursor: string | null
 }
 
 function authHeaders(credential: Credential): Record<string, string> {
@@ -55,8 +60,19 @@ export async function submitAnalysisExport(
   return res.json()
 }
 
-export async function listReportExports(member: MemberCredential): Promise<ReportExport[]> {
-  const res = await fetch(API_BASE + '/reports', { headers: authHeaders(member) })
+export async function listReportExports(
+  member: MemberCredential, before?: string,
+): Promise<ReportPage> {
+  const query = before ? `?before=${encodeURIComponent(before)}` : ''
+  const res = await fetch(API_BASE + '/reports' + query, { headers: authHeaders(member) })
+  if (!res.ok) throw new ApiError(res.status, await safeText(res))
+  return { reports: await res.json(), nextCursor: res.headers.get('X-Next-Cursor') }
+}
+
+export async function retryReportExport(id: string, member: MemberCredential): Promise<ReportExport> {
+  const res = await fetch(API_BASE + `/reports/${encodeURIComponent(id)}/retry`, {
+    method: 'POST', headers: authHeaders(member),
+  })
   if (!res.ok) throw new ApiError(res.status, await safeText(res))
   return res.json()
 }
@@ -135,14 +151,38 @@ export function askStream(
   return postSse('/ask', { question, session_id: sessionId }, credential, signal)
 }
 
+export async function getPending(
+  sessionId: string, credential: Credential, signal: AbortSignal,
+): Promise<PendingEvent | null> {
+  const query = new URLSearchParams({ session_id: sessionId })
+  const res = await fetch(API_BASE + '/ask/pending?' + query, {
+    headers: authHeaders(credential), signal,
+  })
+  if (!res.ok) throw new ApiError(res.status, await safeText(res))
+  return res.json()
+}
+
+export async function discardPending(
+  sessionId: string, cardId: string, credential: Credential, signal: AbortSignal,
+): Promise<void> {
+  const res = await fetch(API_BASE + '/ask/discard', {
+    method: 'POST',
+    headers: authHeaders(credential),
+    body: JSON.stringify({ session_id: sessionId, card_id: cardId }),
+    signal,
+  })
+  if (!res.ok) throw new ApiError(res.status, await safeText(res))
+}
+
 /** 恢复澄清、查询审批或口径确认。 */
 export function resumeStream(
   sessionId: string,
+  cardId: string,
   value: string | { approved: boolean } | MetricDecision,
   credential: Credential,
   signal?: AbortSignal,
 ): AsyncGenerator<AskEvent> {
-  return postSse('/ask/resume', { session_id: sessionId, value }, credential, signal)
+  return postSse('/ask/resume', { session_id: sessionId, card_id: cardId, value }, credential, signal)
 }
 
 /** 图表下载需要调用方凭证，先用 fetch 取回 Blob。 */

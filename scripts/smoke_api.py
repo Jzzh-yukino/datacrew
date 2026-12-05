@@ -7,6 +7,7 @@ import argparse
 import asyncio
 import json
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 
@@ -39,6 +40,7 @@ def _show(events: list[dict]) -> dict | None:
 
 async def main(key: str) -> None:
     headers = {"X-API-Key": key}
+    session = f"smoke-{uuid4().hex}"
     async with httpx.AsyncClient(base_url=BASE, timeout=60) as c:
         # 1. 鉴权：无 key / 错 key 都必须是 401
         r = await c.post("/ask", json={"question": "test"})
@@ -50,7 +52,7 @@ async def main(key: str) -> None:
         # 2. 正常问数（SSE 四节点流式）
         async with c.stream(
             "POST", "/ask",
-            json={"question": "上个月有多少下单用户", "session_id": "smoke-s1"},
+            json={"question": "上个月有多少下单用户", "session_id": f"{session}-normal"},
             headers=headers,
         ) as resp:
             events = await read_sse(resp)
@@ -63,16 +65,23 @@ async def main(key: str) -> None:
         # 3. 澄清流：歧义 -> 中断 -> 恢复 -> 自愈 -> 结果
         async with c.stream(
             "POST", "/ask",
-            json={"question": "上个月各渠道的销售额是多少", "session_id": "smoke-s2"},
+            json={"question": "上个月各渠道的销售额是多少", "session_id": f"{session}-clarify"},
             headers=headers,
         ) as resp:
             events = await read_sse(resp)
         clarify = next((e for e in events if e["event"] == "clarification"), None)
         assert clarify, "歧义问题应触发澄清中断"
         print(f"3. 澄清中断: {clarify['data']['question'][:30]}...")
+        pending = await c.get(
+            "/ask/pending", params={"session_id": f"{session}-clarify"}, headers=headers,
+        )
+        assert pending.status_code == 200 and pending.json() == clarify["data"]
         async with c.stream(
             "POST", "/ask/resume",
-            json={"session_id": "smoke-s2", "value": "实付销售额"},
+            json={
+                "session_id": f"{session}-clarify", "card_id": pending.json()["card_id"],
+                "value": "实付销售额",
+            },
             headers=headers,
         ) as resp:
             events2 = await read_sse(resp)
@@ -85,7 +94,7 @@ async def main(key: str) -> None:
         # 4. 审批流：大表无过滤 -> 中断 -> 批准 -> LIMIT 兜底
         async with c.stream(
             "POST", "/ask",
-            json={"question": "给我所有订单列表", "session_id": "smoke-s3"},
+            json={"question": "给我所有订单列表", "session_id": f"{session}-approval"},
             headers=headers,
         ) as resp:
             events = await read_sse(resp)
@@ -94,7 +103,10 @@ async def main(key: str) -> None:
         print(f"4. 审批中断: {approval['data']['reason'][:30]}...")
         async with c.stream(
             "POST", "/ask/resume",
-            json={"session_id": "smoke-s3", "value": {"approved": True}},
+            json={
+                "session_id": f"{session}-approval", "card_id": approval["data"]["card_id"],
+                "value": {"approved": True},
+            },
             headers=headers,
         ) as resp:
             events2 = await read_sse(resp)

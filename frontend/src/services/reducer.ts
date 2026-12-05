@@ -1,8 +1,6 @@
 // 一次"提问轮次"的状态机（纯函数：state + action -> state，可单测、可时间旅行调试）。
 // 与后端边界：这里的 action 只来自 SSE 事件，不掺任何网络/UI 细节。
-import type {
-  AskEvent, ClarificationEvent, ApprovalEvent, MetricDraft, ResultEvent, NodeDoneEvent,
-} from '@/types/events'
+import type { AskEvent, PendingEvent, ResultEvent, NodeDoneEvent } from '@/types/events'
 
 export type Phase =
   | 'idle' | 'running' | 'clarifying' | 'approving' | 'confirming_metric'
@@ -18,9 +16,7 @@ export interface AskState {
   phase: Phase
   question: string
   timeline: TimelineEntry[]
-  clarification?: ClarificationEvent
-  approval?: ApprovalEvent
-  metricDraft?: MetricDraft
+  pending?: PendingEvent
   result?: ResultEvent
   error?: string
 }
@@ -43,7 +39,7 @@ export function askReducer(state: AskState, action: AskAction): AskState {
     case 'start':
       return { ...initialState, phase: 'running', question: action.question }
     case 'resume':
-      return { ...state, phase: 'running', metricDraft: undefined }
+      return { ...state, phase: 'running', pending: undefined }
     case 'reset':
       return initialState
     case 'cancel':
@@ -53,6 +49,12 @@ export function askReducer(state: AskState, action: AskAction): AskState {
       return applyEvent(state, action.ev)
   }
 }
+
+const PENDING_PHASE = {
+  clarification: 'clarifying',
+  approval: 'approving',
+  metric_confirmation: 'confirming_metric',
+} as const
 
 function applyEvent(state: AskState, ev: AskEvent): AskState {
   switch (ev.event) {
@@ -65,15 +67,15 @@ function applyEvent(state: AskState, ev: AskEvent): AskState {
       }
     }
     case 'clarification':
-      return { ...state, phase: 'clarifying', clarification: ev as ClarificationEvent }
     case 'approval':
-      return { ...state, phase: 'approving', approval: ev as ApprovalEvent }
     case 'metric_confirmation':
-      return { ...state, phase: 'confirming_metric', metricDraft: ev.draft }
+      return {
+        ...state, phase: PENDING_PHASE[ev.event], question: ev.original_question, pending: ev,
+      }
     case 'result':
-      return { ...state, phase: 'done', metricDraft: undefined, result: ev as ResultEvent }
+      return { ...state, phase: 'done', pending: undefined, result: ev as ResultEvent }
     case 'error':
-      return { ...state, phase: 'error', metricDraft: undefined, error: ev.message }
+      return { ...state, phase: 'error', pending: undefined, error: ev.message }
     default:
       return state
   }

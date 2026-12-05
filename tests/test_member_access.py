@@ -11,6 +11,8 @@ import psycopg
 import pytest
 from argon2 import PasswordHasher
 from httpx import ASGITransport, AsyncClient
+from kombu import Producer
+from kombu.exceptions import OperationalError
 
 from app.agents.supervisor import close_checkpointer
 from app.api.main import app
@@ -65,7 +67,17 @@ async def test_login_isolates_pending_analysis_between_members(db_pools, monkeyp
             ask = await client.post("/ask", json=question, headers=headers[0])
             assert ask.status_code == 200
             assert "event: clarification" in ask.text
-            decision = {"session_id": session, "value": "实付销售额"}
+            lookup = {"session_id": session}
+            foreign_card = await client.get("/ask/pending", params=lookup, headers=headers[1])
+            assert foreign_card.status_code == 200 and foreign_card.json() is None
+            own_card = await client.get("/ask/pending", params=lookup, headers=headers[0])
+            assert own_card.status_code == 200 and own_card.json()["event"] == "clarification"
+            card_id = own_card.json()["card_id"]
+            foreign_discard = await client.post(
+                "/ask/discard", json={**lookup, "card_id": card_id}, headers=headers[1],
+            )
+            assert foreign_discard.status_code == 409
+            decision = {"session_id": session, "card_id": card_id, "value": "实付销售额"}
             foreign = await client.post("/ask/resume", json=decision, headers=headers[1])
             assert foreign.status_code == 409
             own = await client.post("/ask/resume", json=decision, headers=headers[0])
@@ -127,10 +139,85 @@ async def test_company_admin_invites_and_disables_analyst(db_pools) -> None:
         await admin_pool().execute("DELETE FROM iam.members WHERE email = ANY($1::text[])", emails)
 
 
-@pytest.mark.usefixtures("jwt_config")
-async def test_member_exports_the_selected_analysis_once(db_pools, monkeypatch) -> None:
+@pytest.fixture
+async def report_api(jwt_config):
+    async with app.router.lifespan_context(app):
+        yield
+
+
+@pytest.mark.usefixtures("jwt_config", "db_pools")
+async def test_reports_page_through_older_items_with_an_owner_bound_cursor() -> None:
+    db = admin_pool()
+    tenant = await db.fetchval("SELECT id FROM iam.tenants WHERE reader_role='datacrew_ro'")
+    password = uuid4().hex
+    password_hash = PasswordHasher().hash(password)
+    emails = [f"{uuid4().hex}@example.test" for _ in range(2)]
+    members = await db.fetch(
+        """
+        INSERT INTO iam.members(tenant_id, email, password_hash, role)
+        SELECT $1, email, $2, 'analyst' FROM unnest($3::text[]) AS email
+        RETURNING id, email
+        """,
+        tenant, password_hash, emails,
+    )
+    member_ids = {member["email"]: member["id"] for member in members}
+    expected = sorted((uuid4() for _ in range(105)), reverse=True)
+    shared_time = datetime(2088, 1, 1, tzinfo=UTC)
+    insert_report = """
+        INSERT INTO mem.report_exports(id, tenant_id, member_id, analysis_id, question,
+                                       snapshot, status, created_at)
+        VALUES ($1, $2, $3, gen_random_uuid(), 'test report', '{}', 'ready', $4)
+    """
+    try:
+        await db.executemany(
+            insert_report, [(key, tenant, member_ids[emails[0]], shared_time) for key in expected],
+        )
+        foreign_id = uuid4()
+        await db.execute(insert_report, foreign_id, tenant, member_ids[emails[1]], shared_time)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            headers = []
+            for email in emails:
+                login = await client.post(
+                    "/auth/login", json={"email": email, "password": password},
+                )
+                assert login.status_code == 200
+                headers.append({"Authorization": f"Bearer {login.json()['access_token']}"})
+            first = await client.get("/reports", headers=headers[0])
+            assert first.status_code == 200
+            assert first.headers.get("X-Next-Cursor") == str(expected[49])
+            assert [report["id"] for report in first.json()] == [str(key) for key in expected[:50]]
+            latest_id = uuid4()
+            await db.execute(
+                insert_report, latest_id, tenant, member_ids[emails[0]],
+                datetime(2088, 2, 1, tzinfo=UTC),
+            )
+            second = await client.get(
+                "/reports", params={"before": first.headers["X-Next-Cursor"]}, headers=headers[0],
+            )
+            assert second.status_code == 200
+            assert [report["id"] for report in second.json()] == [
+                str(key) for key in expected[50:100]
+            ]
+            third = await client.get(
+                "/reports", params={"before": second.headers["X-Next-Cursor"]}, headers=headers[0],
+            )
+            assert third.status_code == 200
+            assert [report["id"] for report in third.json()] == [str(key) for key in expected[100:]]
+            assert "X-Next-Cursor" not in third.headers
+            for owner_headers, cursor in ((headers[0], foreign_id), (headers[1], expected[49])):
+                forbidden = await client.get(
+                    "/reports", params={"before": str(cursor)}, headers=owner_headers,
+                )
+                assert forbidden.status_code == 404
+    finally:
+        await db.execute("DELETE FROM iam.members WHERE email = ANY($1::text[])", emails)
+
+
+@pytest.mark.usefixtures("report_api")
+async def test_member_exports_the_selected_analysis_once(monkeypatch) -> None:
     monkeypatch.setattr(ask_service, "_graph", None)
     monkeypatch.setattr(get_settings(), "llm_mode", "mock")
+    monkeypatch.setattr(get_settings(), "dialogue_memory_enabled", False)
     monkeypatch.setattr(get_settings(), "sql_row_limit", 1)
     tenant = await admin_pool().fetchval(
         "SELECT id FROM iam.tenants WHERE reader_role = 'datacrew_ro'"
@@ -163,17 +250,51 @@ async def test_member_exports_the_selected_analysis_once(db_pools, monkeypatch) 
                 )
                 assert login.status_code == 200
                 headers.append({"Authorization": f"Bearer {login.json()['access_token']}"})
-            first = await client.post(
-                "/ask",
-                json={"question": "2088年3月北京各渠道的订单量", "session_id": session},
-                headers=headers[0],
-            )
+            first_progress = asyncio.Event()
+            allow_first_to_finish = asyncio.Event()
+
+            async def pause_first_stream(scope, receive, send):
+                async def send_with_pause(message):
+                    await send(message)
+                    if message.get("body", b"").startswith(b"event: node_done"):
+                        first_progress.set()
+                        await allow_first_to_finish.wait()
+
+                await app(scope, receive, send_with_pause)
+
+            async with AsyncClient(
+                transport=ASGITransport(app=pause_first_stream), base_url="http://test",
+            ) as first_tab, asyncio.timeout(15):
+                first_request = asyncio.create_task(first_tab.post(
+                    "/ask",
+                    json={"question": "2088年3月北京各渠道的订单量", "session_id": session},
+                    headers=headers[0],
+                ))
+                try:
+                    await first_progress.wait()
+                    overlapping = await client.post(
+                        "/ask",
+                        json={"question": "2088年4月北京各渠道的订单量", "session_id": session},
+                        headers=headers[0],
+                    )
+                    assert "当前会话上一条请求还在处理" in overlapping.text
+                    assert "event: node_done" not in overlapping.text
+                    parallel = await client.post(
+                        "/ask",
+                        json={"question": "2088年4月北京各渠道的订单量", "session_id": uuid4().hex},
+                        headers=headers[0],
+                    )
+                    assert "event: result" in parallel.text and "2088-04-01" in parallel.text
+                finally:
+                    allow_first_to_finish.set()
+                    first = await first_request
             result = [
                 json.loads(line[6:])
                 for line in first.text.splitlines()
                 if line.startswith("data: ")
             ][-1]
             assert result["rows"] == [[channel, 1]]
+            assert "2088-03-01" in result["sql"]
             request = {"session_id": session, "analysis_id": result["analysis_id"]}
             newer = await client.post(
                 "/ask",
@@ -183,9 +304,23 @@ async def test_member_exports_the_selected_analysis_once(db_pools, monkeypatch) 
             assert newer.status_code == 200 and "2088-04-01" in newer.text
             foreign = await client.post("/reports", json=request, headers=headers[1])
             assert foreign.status_code == 404
-            created = await client.post("/reports", json=request, headers=headers[0])
-            assert created.status_code == 202, created.text
-            report_id = created.json()["id"]
+            publish_attempted = Event()
+
+            def unavailable_broker(*_args, **_kwargs):
+                publish_attempted.set()
+                raise OperationalError("temporary broker outage")
+
+            with monkeypatch.context() as broker:
+                broker.setattr(Producer, "publish", unavailable_broker)
+                created = await client.post("/reports", json=request, headers=headers[0])
+                assert created.status_code == 202, created.text
+                assert created.json()["status"] == "pending_dispatch"
+                report_id = created.json()["id"]
+                assert await asyncio.to_thread(publish_attempted.wait, 8)
+                repeated = await client.post("/reports", json=request, headers=headers[0])
+                assert repeated.status_code == 202
+                assert repeated.json()["id"] == report_id
+                assert repeated.json()["status"] == "pending_dispatch"
             path = f"/reports/{report_id}"
             assert (await client.get(path, headers=headers[1])).status_code == 404
 
@@ -195,28 +330,55 @@ async def test_member_exports_the_selected_analysis_once(db_pools, monkeypatch) 
             from app.infra.report_worker import celery_app
 
             connect = psycopg.connect
-            first_attempt = True
+            calls = 0
+            database_recovered = Event()
+            generation_exhausted = Event()
+            failure_write_attempted = Event()
+            generation_states = []
 
             def connect_with_transient_failure(*args, **kwargs):
-                nonlocal first_attempt
-                if first_attempt:
-                    first_attempt = False
+                nonlocal calls
+                calls += 1
+                # 首次生成失败后的状态写入成功，后续尝试和最后一次状态写入均断开。
+                if calls != 2 and not database_recovered.is_set():
+                    if generation_exhausted.is_set():
+                        failure_write_attempted.set()
                     raise psycopg.OperationalError("simulated temporary database disconnection")
                 return connect(*args, **kwargs)
 
-            monkeypatch.setattr(psycopg, "connect", connect_with_transient_failure)
-            observed = set()
-            with start_worker(celery_app, perform_ping_check=False, pool="solo"):
-                async with asyncio.timeout(15):
+            def observe_exhaustion(task_id, state, **_kwargs):
+                if task_id == report_id:
+                    generation_states.append(state)
+                    if state == "FAILURE":
+                        generation_exhausted.set()
+
+            async def wait_for_status(expected: str, timeout: int) -> None:
+                async with asyncio.timeout(timeout):
                     while True:
-                        status = await client.get(path, headers=headers[0])
-                        phase = status.json()["status"]
-                        if phase == "ready":
-                            break
-                        assert phase in {"queued", "running", "retrying"}, status.text
-                        observed.add(phase)
+                        response = await client.get(path, headers=headers[0])
+                        if response.json()["status"] == expected:
+                            return
                         await asyncio.sleep(0.1)
-            assert "retrying" in observed
+
+            monkeypatch.setattr(psycopg, "connect", connect_with_transient_failure)
+            task_postrun.connect(observe_exhaustion)
+            try:
+                with start_worker(celery_app, perform_ping_check=False, pool="solo"):
+                    assert await asyncio.to_thread(generation_exhausted.wait, 20)
+                    assert generation_states == ["RETRY", "RETRY", "RETRY", "FAILURE"]
+                    assert await asyncio.to_thread(failure_write_attempted.wait, 8)
+                    status = await client.get(path, headers=headers[0])
+                    assert status.json()["status"] == "retrying"
+                    database_recovered.set()
+                    await wait_for_status("failed", 8)
+                    forbidden = await client.post(f"{path}/retry", headers=headers[1])
+                    assert forbidden.status_code == 404
+                    await admin_pool().execute("DELETE FROM biz.orders WHERE channel=$1", channel)
+                    retry = await client.post(f"{path}/retry", headers=headers[0])
+                    assert retry.status_code == 202 and retry.json()["id"] == report_id, retry.text
+                    await wait_for_status("ready", 12)
+            finally:
+                task_postrun.disconnect(observe_exhaustion)
             repeat = await client.post("/reports", json=request, headers=headers[0])
             assert repeat.status_code == 202 and repeat.json()["id"] == report_id
             listing = await client.get("/reports", headers=headers[0])
@@ -240,7 +402,7 @@ async def test_member_exports_the_selected_analysis_once(db_pools, monkeypatch) 
                 json={"session_id": session, "analysis_id": newer_result["analysis_id"]},
                 headers=headers[0],
             )
-            assert queued.status_code == 202 and queued.json()["status"] == "queued"
+            assert queued.status_code == 202 and queued.json()["status"] == "pending_dispatch"
             queued_id = queued.json()["id"]
             await admin_pool().execute(
                 "UPDATE iam.members SET active=false WHERE email=$1", emails[0],
@@ -265,6 +427,5 @@ async def test_member_exports_the_selected_analysis_once(db_pools, monkeypatch) 
             cancelled = await client.get(f"/reports/{queued_id}", headers=headers[0])
             assert cancelled.json()["status"] == "revoked"
     finally:
-        await close_checkpointer()
         await admin_pool().execute("DELETE FROM biz.orders WHERE channel=$1", channel)
         await admin_pool().execute("DELETE FROM iam.members WHERE email = ANY($1::text[])", emails)

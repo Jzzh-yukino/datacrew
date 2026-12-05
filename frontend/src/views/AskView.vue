@@ -16,10 +16,10 @@ import { useAsk } from '@/composables/useAsk'
 import { ApiError } from '@/services/api'
 
 const {
-  state, running, errorMessage, apiKey, setApiKey,
+  state, running, recoveringPending, errorMessage, apiKey, setApiKey,
   member, credential, signIn, signOut, analysisSelection,
   sessionId, setSessionId, healthDown, healthState, probeNow,
-  ask, answerClarification, decideApproval, decideMetric, cancel, reset,
+  ask, answerClarification, decideApproval, decideMetric, discard, cancel, reset,
 } = useAsk()
 
 const email = ref('')
@@ -79,7 +79,7 @@ const phaseMeta = computed(() => PHASE_META[state.value.phase] ?? { label: state
     <SessionBar
       :session-id="sessionId"
       :api-key="apiKey"
-      :running="running"
+      :running="running || recoveringPending || !!state.pending"
       :member="!!member"
       @update:session-id="setSessionId"
       @update:api-key="setApiKey"
@@ -92,7 +92,11 @@ const phaseMeta = computed(() => PHASE_META[state.value.phase] ?? { label: state
       <button class="btn btn-ghost btn-sm" @click="probeNow">立即重试</button>
     </div>
 
-    <AskForm :disabled="running || healthDown" @submit="ask" />
+    <AskForm
+      :disabled="running || healthDown || recoveringPending || !!state.pending"
+      :busy="running"
+      @submit="ask"
+    />
 
     <ReportExports
       v-if="member"
@@ -117,25 +121,34 @@ const phaseMeta = computed(() => PHASE_META[state.value.phase] ?? { label: state
       <EventTimeline :entries="state.timeline" />
 
       <ClarificationCard
-        v-if="state.phase === 'clarifying' && state.clarification"
-        :question="state.clarification.question"
-        :options="state.clarification.options"
+        v-if="state.pending?.event === 'clarification'"
+        :key="state.pending.card_id"
+        :question="state.pending.question"
+        :options="state.pending.options"
         @answer="answerClarification"
       />
 
       <ApprovalCard
-        v-if="state.phase === 'approving' && state.approval"
-        :reason="state.approval.reason"
-        :sql="state.approval.sql"
+        v-if="state.pending?.event === 'approval'"
+        :key="state.pending.card_id"
+        :reason="state.pending.reason"
+        :sql="state.pending.sql"
         @decide="decideApproval"
       />
 
       <MetricConfirmationCard
-        v-if="state.phase === 'confirming_metric' && state.metricDraft"
-        :definition="state.metricDraft.definition"
+        v-if="state.pending?.event === 'metric_confirmation'"
+        :key="state.pending.card_id"
+        :definition="state.pending.draft.definition"
         :disabled="running"
         @decide="decideMetric"
       />
+
+      <div v-if="state.pending">
+        <button class="btn btn-ghost btn-sm" :disabled="running || healthDown" @click="discard">
+          放弃这轮问数
+        </button>
+      </div>
 
       <ResultCard v-if="state.result" :result="state.result" :api-key="credential" />
 
