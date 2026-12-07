@@ -7,13 +7,13 @@ import type { TimelineEntry } from '@/services/reducer'
 
 /** 节点名 → 人话。未登记的新节点原样透传（后端加节点前端不瞎）。 */
 export const NODE_LABELS: Record<string, string> = {
-  schema_curator: 'Schema 检索',
-  sql_generator: 'SQL 生成',
-  executor: 'SQL 执行',
-  insight_writer: '结论撰写',
-  clarification: '口径澄清',
-  approval: '人工审批',
-  metric_confirmation: '确认口径',
+  schema_curator: '查找相关数据',
+  sql_generator: '整理查询方式',
+  executor: '读取数据',
+  insight_writer: '整理结论',
+  clarification: '确认统计口径',
+  approval: '确认查询范围',
+  metric_confirmation: '确认指标定义',
 }
 
 /** 节点 → 时间线圆点颜色（与状态语义一致：执行绿/生成蓝/澄清审批黄）。 */
@@ -48,14 +48,14 @@ export function formatLatency(ms?: number): string {
 
 /** detail 键 → 中文标签（未登记的键原样透传：后端加字段前端不瞎）。 */
 export const DETAIL_LABELS: Record<string, string> = {
-  clarified: '已澄清',
+  clarified: '已补充说明',
   preference_applied: '沿用偏好',
-  tables: '命中表',
-  retry: '重试次数',
-  retries_exhausted: '重试耗尽',
-  approval: '审批',
-  error: '错误类型',
-  row_count: '行数',
+  tables: '数据表',
+  retry: '自动重试',
+  retries_exhausted: '已达重试上限',
+  approval: '确认结果',
+  error: '异常信息',
+  row_count: '数据条数',
   chart: '图表',
 }
 
@@ -66,8 +66,13 @@ export function flattenDetail(detail?: Record<string, unknown>, maxLen = 48): [s
   for (const [k, v] of Object.entries(detail)) {
     if (v === null || v === undefined) continue
     let s: string
-    if (typeof v === 'object') s = JSON.stringify(v)
-    else s = String(v)
+    if (Array.isArray(v) && v.every((item) => typeof item !== 'object' || item === null)) {
+      s = v.filter((item) => item !== null && item !== undefined).join('、')
+    } else if (typeof v === 'object') {
+      s = JSON.stringify(v)
+    } else {
+      s = String(v)
+    }
     if (s.length > maxLen) s = s.slice(0, maxLen - 1) + '…'
     out.push([DETAIL_LABELS[k] ?? k, s])
   }

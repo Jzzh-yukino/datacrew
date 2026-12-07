@@ -17,23 +17,28 @@ describe('DataCrew App 外壳', () => {
     vi.stubGlobal('fetch', vi.fn(() => Promise.resolve({ ok: true })))
   })
 
-  it('挂载即显示品牌、链路与健康灯（探测桩返回 ok → 已连接）', async () => {
+  it('挂载即显示品牌、当前对话与健康灯（探测桩返回 ok → 服务已连接）', async () => {
     await router.push('/')
     const w = mount(App, { global: { plugins: [router] } })
     await router.isReady()
-    await vi.waitFor(() => expect(w.text()).toContain('API 已连接'))
+    await vi.waitFor(() => expect(w.text()).toContain('服务已连接'))
     expect(w.text()).toContain('DataCrew')
+    expect(w.text()).toContain('智能问数')
     expect(w.text()).toContain('问数工作台')
+    expect(w.text()).not.toContain('SchemaCurator')
+    expect(w.text()).not.toContain('七道闸')
+    expect(w.text()).not.toContain('SSE v1')
     expect(w.find('.stub-view').exists()).toBe(true)
   })
 
-  it('探测失败（点灯重探）→ 显示不可达并给降级指引（不假装绿）', async () => {
+  it('探测失败（点灯重探）→ 显示服务未连接并给自然提示（不假装绿）', async () => {
     await router.push('/')
     vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new Error('down'))))
     const w = mount(App, { global: { plugins: [router] } })
     await router.isReady()
-    await w.find('.health').trigger('click') // 立即重探：不等 15s 周期
-    await vi.waitFor(() => expect(w.text()).toContain('API 不可达'))
-    expect(w.text()).toContain('docker unpause') // 降级指引跟着出现
+    await w.find('.health').trigger('click')
+    await vi.waitFor(() => expect(w.text()).toContain('服务未连接'))
+    expect(w.text()).toContain('暂时无法连接到数据服务，请稍后重试')
+    expect(w.text()).not.toContain('docker')
   })
 })

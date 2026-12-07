@@ -1,7 +1,4 @@
 <script setup lang="ts">
-// 应用外壳：左侧驾驶舱（品牌/连接状态/会话）+ 右侧主工作区。
-// 重构点：健康灯不再自带 setInterval 轮询——与提问门控共用 useHealth() 单例，
-// "灯绿门关"之类两套探测各跑各的故事就此终结；侧栏会话 ID 直读 session 模块。
 import { computed } from 'vue'
 import { useHealth } from '@/composables/useHealth'
 import { getSessionId } from '@/services/session'
@@ -10,67 +7,59 @@ const { state: health, probeNow } = useHealth()
 const sessionId = computed(() => getSessionId())
 
 const HEALTH_TEXT: Record<string, string> = {
-  probing: '检测中',
-  ok: 'API 已连接 · :8000',
-  unreachable: 'API 不可达',
+  probing: '检查连接中',
+  ok: '服务已连接',
+  unreachable: '服务未连接',
 }
 </script>
 
 <template>
   <div class="app-shell">
-    <aside class="cockpit">
+    <aside class="sidebar">
       <div class="brand">
         <div class="logo">
-          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <ellipse cx="12" cy="5" rx="8" ry="3" /><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5" /><path d="M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6" />
+          <svg viewBox="0 0 32 32" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <path d="m4 10 12-6 12 6-12 6zM4 16l12 6 12-6M4 22l12 6 12-6" />
+            <path d="m11 7 12 6" />
           </svg>
         </div>
         <div class="brand-text">
           <h1>DataCrew</h1>
-          <p>智能问数驾驶舱</p>
+          <p>智能问数</p>
         </div>
       </div>
 
       <div class="side-block">
-        <div class="side-label">连接</div>
-        <button class="health" :class="health.status" title="点击立即重新探测" @click="probeNow">
+        <div class="side-label">服务状态</div>
+        <button type="button" class="health" :class="health.status" title="点击重新检查连接" @click="probeNow">
           <span class="dot" />
           <span>{{ HEALTH_TEXT[health.status] ?? health.status }}</span>
         </button>
         <p v-if="health.status === 'unreachable'" class="side-hint">
-          后端无响应：<code>docker ps</code> 看容器是否 Paused（是则 <code>docker unpause</code> 恢复），
-          或本地起 <code>python -m app.main</code>
+          暂时无法连接到数据服务，请稍后重试。
         </p>
       </div>
 
       <div class="side-block">
-        <div class="side-label">会话</div>
-        <div class="session-chip mono" title="checkpointer thread_id：同一 ID 跨请求延续状态">{{ sessionId }}</div>
-        <p class="side-hint">澄清 / 审批中断的恢复完全依赖此 ID，更换即开新会话线</p>
+        <div class="side-label">当前对话</div>
+        <div class="session-chip">{{ sessionId }}</div>
+        <p class="side-hint">保留同一对话编号可继续追问。</p>
       </div>
 
-      <div class="side-block">
-        <div class="side-label">链路</div>
-        <ul class="flow-list">
-          <li><i class="dot-cyan" />SchemaCurator</li>
-          <li><i class="dot-accent" />SQLGenerator</li>
-          <li><i class="dot-ok" />Executor · 七道闸</li>
-          <li><i class="dot-violet" />InsightWriter</li>
+      <div class="side-block side-tips">
+        <div class="side-label">使用提示</div>
+        <ul class="tips-list">
+          <li>说明时间范围与指标名称，结果更贴合需求</li>
+          <li>遇到统计口径不明确时，可按提示选择或补充</li>
+          <li>查询完成后可切换查看明细数据与趋势图表</li>
         </ul>
-      </div>
-
-      <div class="side-foot">
-        <span class="tag">LLM: mock</span>
-        <span class="tag">SSE v1</span>
       </div>
     </aside>
 
     <main class="workspace">
       <header class="ws-header">
-        <div>
-          <h2>问数工作台</h2>
-          <p class="sub">用自然语言查业务库 · 全链路可审计（SQL / 闸后执行 / 自愈重试 / 人工介入）</p>
-        </div>
+        <h2>问数工作台</h2>
+        <p class="sub">直接提问，快速获取数据与分析结论。</p>
       </header>
       <router-view />
     </main>
@@ -78,65 +67,51 @@ const HEALTH_TEXT: Record<string, string> = {
 </template>
 
 <style scoped>
-.app-shell { min-height: 100vh; display: grid; grid-template-columns: 264px 1fr; }
-
-/* ---- 左侧驾驶舱 ---- */
-.cockpit {
-  background: linear-gradient(180deg, #0a1120, #070c17);
-  border-right: 1px solid var(--border);
-  padding: 22px 18px; display: flex; flex-direction: column; gap: 22px;
-  position: sticky; top: 0; height: 100vh; overflow-y: auto;
+.app-shell { display: grid; grid-template-columns: 256px minmax(0, 1fr); min-height: 100dvh; }
+.sidebar {
+  position: sticky; top: 0; max-height: 100dvh; min-height: 100dvh; overflow-y: auto;
+  padding: 28px 20px 32px; display: flex; flex-direction: column; gap: 24px;
+  background: var(--sidebar-bg); border-right: 1px solid var(--border);
 }
-.brand { display: flex; gap: 12px; align-items: center; }
-.logo {
-  width: 42px; height: 42px; border-radius: 12px; display: grid; place-items: center; flex: none;
-  background: linear-gradient(135deg, var(--accent), var(--accent-2));
-  box-shadow: 0 4px 16px rgba(79, 140, 255, 0.4);
-}
-.brand-text h1 { font-size: 18px; margin: 0; letter-spacing: 0.5px; }
-.brand-text p { margin: 0; font-size: 12px; color: var(--text-dim); }
-.side-block { display: flex; flex-direction: column; gap: 8px; }
-.side-label {
-  font-size: 11px; letter-spacing: 2px; color: var(--text-faint);
-  text-transform: uppercase; font-weight: 600;
-}
+.brand { display: flex; align-items: center; gap: 12px; padding-bottom: 22px; border-bottom: 1px solid var(--border-strong); }
+.logo { display: grid; place-items: center; width: 42px; height: 42px; flex: none; border-radius: var(--radius-m); background: var(--accent); color: var(--panel); }
+.brand-text { min-width: 0; }
+.brand h1, .ws-header h2 { font-size: var(--text-display); letter-spacing: -0.025em; line-height: 1.25; margin: 0; }
+.brand-text p, .side-hint { font-size: var(--text-sm); line-height: 1.55; color: var(--text-faint); margin: 0; }
+.side-block { display: grid; gap: 8px; min-width: 0; }
+.side-label { font-size: var(--text-sm); font-weight: 600; color: var(--text); }
 .health {
-  display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-dim);
-  font-family: var(--mono); background: none; border: none; padding: 0; text-align: left;
+  justify-self: start; display: inline-flex; gap: 9px; align-items: center;
+  color: var(--text-dim); border: 0; background: transparent; padding: 2px 0; font-size: var(--text-sm);
+  transition: color var(--motion);
 }
-.health .dot { width: 8px; height: 8px; border-radius: 50%; background: #64748b; flex: none; }
-.health.up .dot { background: var(--ok); box-shadow: 0 0 10px var(--ok); }
-.health.down .dot { background: var(--err); box-shadow: 0 0 10px var(--err); }
-.health.unreachable .dot { animation: pulse 1.4s ease-in-out infinite; }
-.side-hint { font-size: 12px; color: var(--warn); margin: 0; line-height: 1.5; }
-.side-hint code { background: var(--panel-2); padding: 1px 5px; border-radius: 4px; font-size: 11px; }
+.health:hover { color: var(--text); }
+.dot { width: 8px; height: 8px; flex: none; border-radius: 50%; }
+.health.ok .dot { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+.health.probing .dot { background: var(--text-faint); animation: pulse 1.6s ease-in-out infinite; }
+.health.unreachable .dot { background: var(--err); box-shadow: 0 0 0 3px var(--err-soft); animation: pulse 1.6s ease-in-out infinite; }
 .session-chip {
-  font-size: 12.5px; color: var(--cyan); background: var(--panel);
-  border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  border-left: 2px solid var(--border-strong); padding-left: 10px;
+  overflow-wrap: anywhere; font-size: var(--text-sm); font-weight: 500; color: var(--text-dim);
 }
-.flow-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 7px; }
-.flow-list li { display: flex; align-items: center; gap: 9px; font-size: 12.5px; color: var(--text-dim); }
-.flow-list i { width: 7px; height: 7px; border-radius: 50%; flex: none; }
-.dot-cyan { background: var(--cyan); }
-.dot-accent { background: var(--accent); }
-.dot-ok { background: var(--ok); }
-.dot-violet { background: var(--accent-2); }
-
-.side-foot { margin-top: auto; display: flex; gap: 8px; }
-
-/* ---- 右侧工作区 ---- */
-.workspace { min-width: 0; display: flex; flex-direction: column; }
-.ws-header {
-  padding: 20px 32px 6px; display: flex; justify-content: space-between; align-items: flex-end;
+.side-tips { margin-top: auto; padding-top: 18px; border-top: 1px solid var(--border); }
+.tips-list {
+  margin: 0; padding-left: 16px; display: grid; gap: 8px;
+  font-size: var(--text-sm); line-height: 1.55; color: var(--text-faint);
 }
-.ws-header h2 { margin: 0; font-size: 20px; letter-spacing: 0.5px; }
-.ws-header .sub { margin: 4px 0 0; font-size: 12.5px; color: var(--text-dim); }
-
+.workspace { min-width: 0; width: 100%; max-width: 960px; margin-inline: auto; padding: 36px clamp(20px, 3.5vw, 48px) 64px; }
+.ws-header { margin-bottom: 24px; }
+.sub { margin: 6px 0 0; color: var(--text-dim); }
 @media (max-width: 920px) {
-  .app-shell { grid-template-columns: 1fr; }
-  .cockpit { position: static; height: auto; flex-direction: row; flex-wrap: wrap; align-items: center; }
-  .cockpit .side-block:nth-child(4), .cockpit .side-foot { display: none; }
-  .ws-header { padding: 16px 18px 4px; }
+  .app-shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .sidebar {
+    position: static; max-height: none; min-height: 0; overflow: visible;
+    flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px 16px; padding: 14px 16px; border-right: 0; border-bottom: 1px solid var(--border);
+  }
+  .brand { border-bottom: 0; padding-bottom: 0; }
+  .sidebar .side-label, .sidebar .side-hint, .sidebar .side-block:nth-child(n+3) { display: none; }
+  .workspace { padding: 20px 16px 48px; }
+  .ws-header { margin-bottom: 18px; }
 }
 </style>

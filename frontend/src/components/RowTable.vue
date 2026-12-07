@@ -1,6 +1,4 @@
 <script setup lang="ts">
-// 结果表预览：截断展示（5 万行不值得塞进 DOM）。行号列 + 数字列右对齐，
-// 等宽字体保证扫读时不跳列。空结果走设计系统 EmptyState：说清"为什么空"。
 import { computed } from 'vue'
 import EmptyState from './base/EmptyState.vue'
 
@@ -23,7 +21,7 @@ function isNumeric(v: unknown): boolean {
 </script>
 
 <template>
-  <div v-if="columns && columns.length > 0" class="table-wrap">
+  <div v-if="columns && columns.length > 0 && shownRows.length > 0" class="table-wrap">
     <table>
       <thead>
         <tr>
@@ -39,23 +37,24 @@ function isNumeric(v: unknown): boolean {
       </tbody>
     </table>
     <p v-if="rows && rows.length > MAX_ROWS" class="faint trunc-note">
-      仅预览前 {{ MAX_ROWS }} 行，共 {{ rows.length }} 行
+      仅展示前 {{ MAX_ROWS }} 条，共 {{ rows.length }} 条
     </p>
   </div>
-  <EmptyState v-else icon="▤" title="本次查询没有返回行数据" description="SQL 经七道闸后执行成功，但结果集为空——过滤条件未命中任何行，可调整时间范围或口径再试。" />
+  <EmptyState
+    v-else
+    icon="▤"
+    title="暂无符合条件的数据"
+    description="没有查到符合条件的数据，可以试着调整时间范围或换一种问法。"
+  />
 </template>
 
 <style scoped>
-.table-wrap { overflow: auto; max-height: 340px; border: 1px solid var(--border); border-radius: 10px; }
-table { border-collapse: collapse; width: 100%; font-size: 12.5px; font-family: var(--mono); }
-th, td { border-bottom: 1px solid var(--border); padding: 7px 12px; text-align: left; white-space: nowrap; }
-th {
-  background: var(--panel-2); position: sticky; top: 0; color: var(--text-dim);
-  font-weight: 600; letter-spacing: 0.5px;
-}
-tbody tr:hover { background: var(--accent-soft); }
-td { color: var(--text); }
-td.num { text-align: right; font-variant-numeric: tabular-nums; }
-.rownum { color: var(--text-faint); width: 1%; user-select: none; }
-.trunc-note { margin: 8px 2px 0; font-size: 12px; }
+.table-wrap { overflow: auto; max-height: 360px; border: 1px solid var(--border); border-radius: var(--radius-s); }
+table { border-collapse: separate; border-spacing: 0; width: 100%; font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+th, td { border-bottom: 1px solid var(--border); padding: 9px 12px; white-space: nowrap; text-align: left; }
+th { background: var(--panel-2); position: sticky; top: 0; color: var(--text-dim); font-weight: 600; }
+tbody tr:hover { background: var(--panel-2); }
+.num, .rownum { text-align: right; font-variant-numeric: tabular-nums; }
+.rownum { color: var(--text-faint); width: 1%; }
+.trunc-note { padding: 8px 12px; margin: 0; font-size: var(--text-sm); }
 </style>

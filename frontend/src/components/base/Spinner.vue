@@ -8,9 +8,5 @@ defineProps<{ size?: number }>()
 </template>
 
 <style scoped>
-.base-spinner {
-  display: inline-block; flex: none;
-  border: 2px solid rgba(255, 255, 255, 0.35); border-top-color: #fff; border-radius: 50%;
-  animation: spin 0.7s linear infinite;
-}
+.base-spinner { display: inline-block; flex: none; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .7s linear infinite; }
 </style>

@@ -18,12 +18,13 @@ describe('flattenDetail', () => {
     ])
   })
 
-  it('嵌套对象转 JSON 摘要，超长截断带省略号', () => {
-    const rows = flattenDetail({ obj: { a: 1 }, long: 'x'.repeat(60) })
+  it('嵌套对象转 JSON 摘要，简单数组按顿号拼接，超长截断带省略号', () => {
+    const rows = flattenDetail({ obj: { a: 1 }, tables: ['orders', 'users'], long: 'x'.repeat(60) })
     expect(rows[0]).toEqual(['obj', '{"a":1}'])
-    expect(rows[1][0]).toBe('long')
-    expect(rows[1][1].endsWith('…')).toBe(true)
-    expect(rows[1][1].length).toBeLessThanOrEqual(48)
+    expect(rows[1]).toEqual(['数据表', 'orders、users'])
+    expect(rows[2][0]).toBe('long')
+    expect(rows[2][1].endsWith('…')).toBe(true)
+    expect(rows[2][1].length).toBeLessThanOrEqual(48)
   })
 
   it('已知 detail 键翻译成中文标签，未知键原样透传', () => {
@@ -49,7 +50,7 @@ describe('buildTimelineRows', () => {
     expect(rows.map((r) => r.attempt)).toEqual([1, 1, 2])
     expect(rows[0].key).toBe('executor#1')
     expect(rows[2].key).toBe('executor#2')
-    expect(rows[2].label).toBe('SQL 执行')
+    expect(rows[2].label).toBe('读取数据')
   })
 
   it('未登记节点原样透传（后端加节点前端不瞎）', () => {

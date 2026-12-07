@@ -70,14 +70,14 @@ describe('AskView 旅程', () => {
     stubBackend({ healthOk: () => healthOk })
     const w = mount(AskView)
     await flushPromises()
-    expect(w.text()).toContain('后端不可达') // 探测中即视为不可达：门控先行
+    expect(w.text()).toContain('数据服务暂时未连接') // 探测中即视为不可达：门控先行
 
     await w.find('.health-banner button').trigger('click') // 立即重试（仍失败）
     await flushPromises()
 
     healthOk = true
     await w.find('.health-banner button').trigger('click')
-    await vi.waitFor(() => expect(w.text()).not.toContain('后端不可达'))
+    await vi.waitFor(() => expect(w.text()).not.toContain('数据服务暂时未连接'))
   })
 
   it('提问出澄清卡；点选项回答后出结果卡，全程无错误横幅', async () => {
@@ -113,7 +113,7 @@ describe('AskView 旅程', () => {
       await w.find('textarea').setValue('下一个问题')
       const submit = w.find<HTMLButtonElement>('.ask-form .cmd button')
       expect(submit.element.disabled).toBe(true)
-      const discard = w.findAll('button').find((button) => button.text() === '放弃这轮问数')!
+      const discard = w.findAll('button').find((button) => button.text() === '放弃本次提问')!
       await discard.trigger('click')
 
       await vi.waitFor(() => expect(submit.element.disabled).toBe(false))
@@ -135,7 +135,7 @@ describe('AskView 旅程', () => {
     try {
       await vi.waitFor(() => expect(w.text()).toContain('SELECT 1'))
       pending = { ...pending, card_id: 'approval-2', original_question: '新查询', sql: 'SELECT 2' }
-      const approve = w.findAll('.approval button').find((button) => button.text().includes('批准'))!
+      const approve = w.findAll('.approval button').find((button) => button.text().includes('确认并继续'))!
       await approve.trigger('click')
 
       await vi.waitFor(() => expect(w.text()).toContain('SELECT 2'))
@@ -181,6 +181,41 @@ describe('AskView 旅程', () => {
         definition_digest: draft.definition_digest, approved },
     })
     expect(w.find('.metric-confirmation').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('顶部上下文栏默认折叠设置面板，展开后可切换对话与登录', async () => {
+    const fetch = vi.fn(async (url: string) => {
+      const u = String(url)
+      if (u.endsWith('/health')) return { ok: true }
+      if (u.includes('/ask/pending?')) return { ok: true, json: async () => null }
+      if (u.endsWith('/auth/login')) {
+        return { ok: true, json: async () => ({ access_token: 'tok-1' }) }
+      }
+      if (u.startsWith('/reports')) return Response.json([])
+      return { ok: true, json: async () => null }
+    })
+    vi.stubGlobal('fetch', fetch)
+    const w = mount(AskView)
+    await flushPromises()
+
+    const toggle = w.findAll('button').find((b) => b.text() === '账号与设置')!
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    expect(w.find('#workspace-settings').exists()).toBe(false)
+
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+    expect(w.find('#workspace-settings').exists()).toBe(true)
+
+    await w.find('#workspace-settings input[type="email"]').setValue('analyst@company.com')
+    await w.find('#workspace-settings input[type="password"]').setValue('secret123')
+    await w.find('#workspace-settings form.member-login').trigger('submit')
+    await flushPromises()
+
+    expect(w.text()).toContain('analyst@company.com')
+    expect(w.text()).toContain('退出登录')
+    expect(w.find('#workspace-settings').exists()).toBe(false)
+
     w.unmount()
   })
 })

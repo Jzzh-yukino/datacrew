@@ -44,15 +44,8 @@ onUnmounted(() => { if (objectUrl.value) URL.revokeObjectURL(objectUrl.value) })
 </template>
 
 <style scoped>
-.chart { min-height: 40px; }
-.chart-paper {
-  background: #fff; border-radius: 10px; padding: 14px;
-  box-shadow: 0 4px 20px rgba(0,0,0,0.35);
-}
+.chart-paper { background: var(--panel-2); border-radius: var(--radius-m); padding: 12px; }
 .chart-paper img { display: block; width: 100%; height: auto; }
-.chart-msg {
-  font-size: 13px; padding: 18px; text-align: center; color: var(--text-dim); font-family: var(--mono);
-  display: flex; align-items: center; justify-content: center; gap: 8px;
-}
-.chart-msg .err { color: var(--err); margin: 0 0 8px; }
+.chart-msg { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px; padding: 18px; color: var(--text-dim); font-size: var(--text-sm); }
+.chart-msg .err { color: var(--err); margin: 0; }
 </style>

@@ -16,15 +16,13 @@ const html = computed(() =>
 </template>
 
 <style scoped>
-.markdown :deep(table) { border-collapse: collapse; margin: 12px 0; display: block; overflow: auto; }
-.markdown :deep(th), .markdown :deep(td) { border: 1px solid var(--border); padding: 6px 14px; }
-.markdown :deep(th) { background: var(--card-2); color: var(--text-dim); font-family: var(--mono); font-size: 12.5px; }
-.markdown :deep(h1), .markdown :deep(h2), .markdown :deep(h3) { margin: 16px 0 6px; }
-.markdown :deep(p) { margin: 8px 0; line-height: 1.8; }
-.markdown :deep(code) { background: #0a0f1c; padding: 1px 6px; border-radius: 5px; color: var(--cyan); font-family: var(--mono); font-size: 12.5px; }
-.markdown :deep(pre) { background: #0a0f1c; }
-.markdown :deep(pre code) { background: none; padding: 0; }
-.markdown :deep(ul) { margin: 6px 0; padding-left: 22px; }
-.markdown :deep(li) { margin: 3px 0; }
-.markdown :deep(strong) { color: var(--text); }
+.markdown { overflow-wrap: anywhere; }
+.markdown :deep(p) { max-width: 65ch; margin: 8px 0; line-height: 1.65; }
+.markdown :deep(table) { border-collapse: collapse; display: block; overflow: auto; margin: 12px 0; }
+.markdown :deep(th), .markdown :deep(td) { padding: 6px 12px; border: 1px solid var(--border); text-align: left; }
+.markdown :deep(th) { background: var(--panel-2); font-weight: 600; }
+.markdown :deep(code) { color: var(--code-inline-text); background: var(--code-inline-bg); padding: 1px 5px; border-radius: 4px; font-size: var(--text-sm); }
+.markdown :deep(pre code) { background: transparent; color: inherit; padding: 0; }
+.markdown :deep(img) { max-width: 100%; height: auto; }
+.markdown :deep(a) { color: var(--accent); }
 </style>

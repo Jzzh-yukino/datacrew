@@ -1,8 +1,4 @@
 <script setup lang="ts">
-// 问数主页面：接线层——所有判断逻辑在 reducer/api/解析器里（均有单测），
-// 这里只负责状态分发与组件编排。
-// 重构点：执行时间线（EventTimeline）真正上了屏——reducer 早就累积了
-// node_done 序列，旧版只存不显，"自愈重试可见"是空头支票。
 import { computed, onUnmounted, ref } from 'vue'
 import AskForm from '@/components/AskForm.vue'
 import SessionBar from '@/components/SessionBar.vue'
@@ -22,7 +18,9 @@ const {
   ask, answerClarification, decideApproval, decideMetric, discard, cancel, reset,
 } = useAsk()
 
+const settingsOpen = ref(false)
 const email = ref('')
+const signedInEmail = ref('')
 const password = ref('')
 const signingIn = ref(false)
 const loginError = ref('')
@@ -30,8 +28,11 @@ const loginError = ref('')
 async function submitLogin() {
   signingIn.value = true
   loginError.value = ''
+  const targetEmail = email.value.trim()
   try {
-    await signIn(email.value, password.value)
+    await signIn(targetEmail, password.value)
+    signedInEmail.value = targetEmail
+    settingsOpen.value = false
   } catch (error) {
     loginError.value = error instanceof ApiError && error.status === 401
       ? '邮箱或密码不正确'
@@ -42,22 +43,25 @@ async function submitLogin() {
   }
 }
 
-// 不可达持续多久：给用户"等了多久"的实感，也帮判断是不是真死了
+function handleSignOut() {
+  signOut()
+  signedInEmail.value = ''
+}
+
 const downSeconds = ref(0)
 const timer = window.setInterval(() => {
   downSeconds.value = Math.max(0, Math.round((Date.now() - healthState.since) / 1000))
 }, 1000)
 onUnmounted(() => window.clearInterval(timer))
 
-// 状态徽标：让用户永远知道系统现在卡在哪一步（尤其 interrupt 挂起时）
 const PHASE_META: Record<string, { label: string; tone: string }> = {
   idle: { label: '待命', tone: '' },
-  running: { label: '执行中', tone: 'accent' },
-  clarifying: { label: '等待人工澄清', tone: 'warn' },
-  approving: { label: '等待人工审批', tone: 'warn' },
-  confirming_metric: { label: '等待确认口径', tone: 'warn' },
+  running: { label: '分析中', tone: 'accent' },
+  clarifying: { label: '等待补充说明', tone: 'warn' },
+  approving: { label: '等待确认', tone: 'warn' },
+  confirming_metric: { label: '等待确认指标', tone: 'warn' },
   done: { label: '已完成', tone: 'ok' },
-  error: { label: '失败', tone: 'err' },
+  error: { label: '查询失败', tone: 'err' },
   cancelled: { label: '已取消', tone: '' },
 }
 const phaseMeta = computed(() => PHASE_META[state.value.phase] ?? { label: state.value.phase, tone: '' })
@@ -65,31 +69,71 @@ const phaseMeta = computed(() => PHASE_META[state.value.phase] ?? { label: state
 
 <template>
   <div class="ask-view">
-    <form class="member-login" v-if="!member" @submit.prevent="submitLogin">
-      <label>成员邮箱 <input v-model="email" type="email" autocomplete="username" required /></label>
-      <label>密码 <input v-model="password" type="password" autocomplete="current-password" required /></label>
-      <button class="btn btn-sm" type="submit" :disabled="signingIn">登录</button>
-      <p v-if="loginError" role="alert">{{ loginError }}</p>
-    </form>
-    <div v-else class="member-login">
-      <span>{{ email }}</span>
-      <button class="btn btn-ghost btn-sm" @click="signOut">退出登录</button>
+    <div class="context-wrap">
+      <div class="context-bar">
+        <div class="context-summary">
+          <span class="ctx-item">当前对话 <strong>{{ sessionId }}</strong></span>
+          <span class="ctx-sep" aria-hidden="true">·</span>
+          <template v-if="member">
+            <span class="ctx-item">{{ signedInEmail || email || '已登录成员账号' }}</span>
+            <button type="button" class="btn btn-ghost btn-sm" @click="handleSignOut">退出登录</button>
+          </template>
+          <span v-else class="ctx-item muted">未登录成员账号</span>
+        </div>
+
+        <div class="context-actions">
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            :disabled="running || recoveringPending || !!state.pending"
+            @click="reset"
+          >
+            清空
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            :aria-expanded="settingsOpen"
+            aria-controls="workspace-settings"
+            @click="settingsOpen = !settingsOpen"
+          >
+            {{ settingsOpen ? '收起设置' : '账号与设置' }}
+          </button>
+        </div>
+      </div>
+
+      <div v-if="settingsOpen" id="workspace-settings" class="settings-drawer rise">
+        <form v-if="!member" class="member-login" @submit.prevent="submitLogin">
+          <label class="field">
+            <span>成员邮箱</span>
+            <input v-model="email" type="email" autocomplete="username" placeholder="name@company.com" required />
+          </label>
+          <label class="field">
+            <span>密码</span>
+            <input v-model="password" type="password" autocomplete="current-password" placeholder="请输入密码" required />
+          </label>
+          <button class="btn btn-primary btn-sm" type="submit" :disabled="signingIn">
+            {{ signingIn ? '登录中…' : '登录' }}
+          </button>
+          <p v-if="loginError" class="login-error" role="alert">{{ loginError }}</p>
+        </form>
+
+        <SessionBar
+          :session-id="sessionId"
+          :api-key="apiKey"
+          :running="running || recoveringPending || !!state.pending"
+          :member="!!member"
+          @update:session-id="setSessionId"
+          @update:api-key="setApiKey"
+        />
+      </div>
     </div>
 
-    <SessionBar
-      :session-id="sessionId"
-      :api-key="apiKey"
-      :running="running || recoveringPending || !!state.pending"
-      :member="!!member"
-      @update:session-id="setSessionId"
-      @update:api-key="setApiKey"
-      @reset="reset"
-    />
-
     <div v-if="healthDown" class="banner health-banner rise">
-      <b>后端不可达{{ healthState.status === 'probing' ? '（探测中）' : '已 ' + downSeconds + 's' }}</b>
-      <span>提问已临时禁用。检查容器是否 Paused，或本地起 <code>python -m app.main</code>。</span>
-      <button class="btn btn-ghost btn-sm" @click="probeNow">立即重试</button>
+      <span>
+        <b>数据服务暂时未连接</b>{{ healthState.status === 'probing' ? '（检查连接中）' : `（已等待 ${downSeconds}s）` }}，暂时无法提问，请稍后重试。
+      </span>
+      <button type="button" class="btn btn-ghost btn-sm" @click="probeNow">重试连接</button>
     </div>
 
     <AskForm
@@ -105,16 +149,16 @@ const phaseMeta = computed(() => PHASE_META[state.value.phase] ?? { label: state
     />
 
     <div v-if="errorMessage" class="banner error-banner rise">
-      <b>出错了</b><span>{{ errorMessage }}</span>
+      <b>提示</b><span>{{ errorMessage }}</span>
     </div>
 
     <template v-if="state.phase !== 'idle'">
       <div class="run-head rise">
         <span class="tag" :class="phaseMeta.tone">{{ phaseMeta.label }}</span>
-        <span class="q-text">"{{ state.question }}"</span>
+        <span class="q-text">“{{ state.question }}”</span>
         <span v-if="running" class="running">
-          <span class="pulse">●</span> 运行中
-          <button class="btn btn-ghost btn-sm" @click="cancel">取消</button>
+          <span class="pulse" aria-hidden="true">●</span> 分析中
+          <button type="button" class="btn btn-ghost btn-sm" @click="cancel">取消</button>
         </span>
       </div>
 
@@ -145,108 +189,66 @@ const phaseMeta = computed(() => PHASE_META[state.value.phase] ?? { label: state
       />
 
       <div v-if="state.pending">
-        <button class="btn btn-ghost btn-sm" :disabled="running || healthDown" @click="discard">
-          放弃这轮问数
+        <button type="button" class="btn btn-ghost btn-sm" :disabled="running || healthDown" @click="discard">
+          放弃本次提问
         </button>
       </div>
 
       <ResultCard v-if="state.result" :result="state.result" :api-key="credential" />
 
-      <p v-if="state.phase === 'cancelled'" class="banner cancel-banner rise">本轮已取消，没有产生结果。轨迹保留在上方供参考。</p>
+      <p v-if="state.phase === 'cancelled'" class="banner cancel-banner rise">已取消本次提问。</p>
 
       <div v-if="state.phase === 'error' && state.error" class="card error-card rise">
-        <div class="card-title" style="color: var(--err);">本轮失败</div>
+        <div class="card-title error-title">查询失败</div>
         <p class="err-text">{{ state.error }}</p>
       </div>
     </template>
-
-    <div v-else class="onboard">
-      <h3>三条内置路径</h3>
-      <div class="paths">
-        <div class="path ok">
-          <div class="path-tag">正常问</div>
-          <p>各渠道实付销售额</p>
-          <span class="path-flow">schema_curator → sql_generator → executor → insight_writer</span>
-        </div>
-        <div class="path warn">
-          <div class="path-tag">澄清追问</div>
-          <p>含糊口径触发中断</p>
-          <span class="path-flow">人的回答经 /ask/resume 回到状态机</span>
-        </div>
-        <div class="path accent">
-          <div class="path-tag">人工审批</div>
-          <p>大表无过滤查询被挂起</p>
-          <span class="path-flow">{{ '{approved}' }} 参数回传，批准后自动补 LIMIT</span>
-        </div>
-      </div>
-    </div>
   </div>
 </template>
 
 <style scoped>
+.ask-view { display: grid; grid-template-columns: minmax(0, 1fr); gap: 22px; }
+.context-wrap {
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 12px;
+}
+.context-bar {
+  display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 8px 16px; min-height: 34px;
+}
+.context-summary {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px;
+  font-size: var(--text-sm);
+}
+.context-actions {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px;
+  font-size: var(--text-sm); margin-left: auto;
+}
+.ctx-item { color: var(--text-dim); overflow-wrap: anywhere; }
+.ctx-item strong { color: var(--text); font-weight: 600; }
+.ctx-sep { color: var(--border-strong); }
+.settings-drawer {
+  display: grid; gap: 16px;
+  margin-top: 12px; padding: 16px 18px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-m);
+}
 .member-login {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
+  display: flex; align-items: end; flex-wrap: wrap; gap: 12px 16px;
+  padding-bottom: 16px; border-bottom: 1px solid var(--border);
 }
-.member-login label { display: flex; align-items: center; gap: 6px; }
-.member-login input { padding: 6px 10px; }
-.member-login [role='alert'] { color: var(--err); }
-.ask-view {
-  display: flex; flex-direction: column; gap: 16px;
-  padding: 16px 32px 60px; max-width: 980px; width: 100%;
-}
+.member-login .field { display: grid; gap: 6px; flex: 1 1 180px; min-width: 0; }
+.member-login .field span { color: var(--text-dim); font-size: var(--text-sm); font-weight: 500; }
+.login-error { flex: 1 1 100%; margin: 0; font-size: var(--text-sm); color: var(--err); }
+.banner, .run-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; overflow-wrap: anywhere; }
 .banner {
-  display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap;
-  border-radius: var(--radius-m); padding: 11px 16px; margin: 0; font-size: 13px;
+  font-size: var(--text-sm); border: 1px solid var(--border);
+  padding: 12px 16px; border-radius: var(--radius-m); margin: 0; background: var(--panel);
 }
-.banner b { flex: none; }
-.error-banner {
-  background: var(--err-soft); border: 1px solid rgba(255, 107, 107, 0.4); color: var(--err);
-}
-.health-banner {
-  background: var(--warn-soft); border: 1px solid rgba(251, 191, 36, 0.4); color: var(--warn);
-  align-items: center;
-}
-.health-banner code { font-family: var(--mono); font-size: 12px; }
-.health-banner .btn { margin-left: auto; }
-.cancel-banner {
-  background: var(--panel); border: 1px solid var(--border); color: var(--text-dim);
-}
-.run-head { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; padding: 2px; }
-.q-text { color: var(--text); font-size: 14.5px; font-weight: 600; }
-.running {
-  margin-left: auto; display: inline-flex; gap: 10px; align-items: center;
-  color: var(--accent); font-size: 12px; font-family: var(--mono);
-}
-.err-text { color: var(--err); font-size: 13px; margin: 0; }
+.health-banner, .error-banner { background: var(--err-soft); border-color: var(--err-border); }
+.health-banner b, .error-banner, .err-text, .error-title { color: var(--err); }
+.health-banner button, .running { margin-left: auto; }
+.running { display: flex; gap: 8px; align-items: center; font-size: var(--text-sm); color: var(--accent); }
 .error-card { border-left: 3px solid var(--err); }
-
-/* ---- 空态：三条路径 ---- */
-.onboard h3 { margin: 8px 0 12px; font-size: 14px; color: var(--text-dim); letter-spacing: 1px; }
-.paths { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
-.path {
-  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-l);
-  padding: 16px; display: flex; flex-direction: column; gap: 6px;
-  transition: border-color .15s, transform .15s;
-}
-.path:hover { border-color: var(--border-strong); transform: translateY(-2px); }
-.path p { margin: 0; font-size: 13.5px; font-weight: 600; }
-.path-flow { font-family: var(--mono); font-size: 11px; color: var(--text-faint); line-height: 1.5; }
-.path-tag {
-  align-self: flex-start; font-family: var(--mono); font-size: 10px; padding: 1px 8px;
-  border-radius: 5px; background: var(--card-2); color: var(--text-dim);
-}
-.path.ok { border-top: 2px solid var(--ok); }
-.path.ok .path-tag { color: var(--ok); }
-.path.warn { border-top: 2px solid var(--warn); }
-.path.warn .path-tag { color: var(--warn); }
-.path.accent { border-top: 2px solid var(--accent); }
-.path.accent .path-tag { color: var(--accent); }
-
-@media (max-width: 760px) {
-  .paths { grid-template-columns: 1fr; }
-  .ask-view { padding: 14px 16px 40px; }
-}
+.err-text { margin: 0; }
+.q-text { font-weight: 600; }
 </style>

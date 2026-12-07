@@ -3,6 +3,7 @@
 // （时间线的重试徽标、Markdown 消毒、结果卡标签页），值得单测锁死。
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
+import AskForm from '@/components/AskForm.vue'
 import EventTimeline from '@/components/EventTimeline.vue'
 import MarkdownBlock from '@/components/MarkdownBlock.vue'
 import ReportExports from '@/components/ReportExports.vue'
@@ -57,7 +58,7 @@ describe('EventTimeline', () => {
     expect(w.find('.timeline').exists()).toBe(false)
   })
 
-  it('渲染节点中文名 + 延迟 + 合计', () => {
+  it('渲染步骤中文名 + 延迟 + 耗时（不暴露内部节点名）', () => {
     const w = mount(EventTimeline, {
       props: {
         entries: [
@@ -66,13 +67,16 @@ describe('EventTimeline', () => {
         ],
       },
     })
-    expect(w.text()).toContain('Schema 检索')
+    expect(w.text()).toContain('查找相关数据')
+    expect(w.text()).toContain('整理查询方式')
     expect(w.text()).toContain('12ms')
     expect(w.text()).toContain('340ms')
-    expect(w.text()).toContain('合计 352ms')
+    expect(w.text()).toContain('耗时 352ms')
+    expect(w.find('.tl-node').exists()).toBe(false)
+    expect(w.text()).not.toContain('schema_curator')
   })
 
-  it('同节点第二次出现打 ×2 重试徽标（自愈可见）', () => {
+  it('同步骤第二次出现打 ×2 重试徽标', () => {
     const w = mount(EventTimeline, {
       props: {
         entries: [
@@ -84,7 +88,7 @@ describe('EventTimeline', () => {
     const retry = w.findAll('.tl-retry')
     expect(retry).toHaveLength(1)
     expect(retry[0].text()).toBe('×2')
-    expect(w.text()).toContain('SQL 执行')
+    expect(w.text()).toContain('读取数据')
   })
 
   it('detail 扁平化为 chip（含嵌套对象 JSON 摘要）', () => {
@@ -120,10 +124,13 @@ describe('ResultCard', () => {
   const mountCard = (patch: Partial<ResultEvent> = {}) =>
     mount(ResultCard, { props: { result: { ...baseResult, ...patch }, apiKey: 'dev-key-001' } })
 
-  it('默认落在结论页，展示统计', () => {
-    const w = mountCard()
+  it('默认落在结论页，展示统计且不含技术黑话', () => {
+    const w = mountCard({ retry_count: 1 })
     expect(w.text()).toContain('查询完成')
     expect(w.text()).toContain('120 万')
+    expect(w.text()).toContain('已自动修正 1 次')
+    expect(w.text()).not.toContain('七道闸')
+    expect(w.text()).not.toContain('自愈')
     expect(w.find('.markdown').exists()).toBe(true)
   })
 
@@ -136,10 +143,30 @@ describe('ResultCard', () => {
   it('点击 Tab 切换标签页', async () => {
     const w = mountCard()
     const tabs = w.findAll('.tab')
-    await tabs[2].trigger('click') // 数据
+    expect(tabs.map((t) => t.text())).toEqual(['结论', '查询明细', '数据表', '图表'])
+    await tabs[2].trigger('click') // 数据表
     expect(w.find('table').exists()).toBe(true)
     expect(w.text()).toContain('#') // 行号列
-    await tabs[1].trigger('click') // SQL
+    await tabs[1].trigger('click') // 查询明细
     expect(w.find('pre').text()).toContain('SELECT')
+  })
+})
+
+describe('AskForm', () => {
+  it('展示纯业务示例问题且无测试标签或接口路径，点击即填入', async () => {
+    const w = mount(AskForm, { props: { disabled: false } })
+    expect(w.text()).not.toContain('POST /ask')
+    expect(w.text()).not.toContain('正常问')
+    expect(w.text()).not.toContain('澄清')
+    expect(w.text()).not.toContain('审批')
+
+    const examples = w.findAll('.example-link')
+    expect(examples.map((b) => b.text())).toEqual([
+      '上个月各渠道实付销售额是多少',
+      '销售额是多少',
+      '流量日志表一共有多少行记录',
+    ])
+    await examples[1].trigger('click')
+    expect((w.find('textarea').element as HTMLTextAreaElement).value).toBe('销售额是多少')
   })
 })

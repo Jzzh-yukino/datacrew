@@ -1,6 +1,4 @@
 <script setup lang="ts">
-// 提问命令栏：示例问题覆盖三条路径（正常问 / 模糊追问 / 大表审批），方便演示。
-// textarea 随内容长高（4 行封顶），长问题不用在内嵌滚动条里打字。
 import { nextTick, ref, watch } from 'vue'
 import BaseButton from './base/BaseButton.vue'
 
@@ -10,9 +8,9 @@ const question = ref('')
 const ta = ref<HTMLTextAreaElement | null>(null)
 
 const EXAMPLES = [
-  { q: '上个月各渠道实付销售额是多少', kind: 'ok', label: '正常问' },
-  { q: '销售额是多少', kind: 'warn', label: '澄清' },
-  { q: '流量日志表一共有多少行记录', kind: 'accent', label: '审批' },
+  '上个月各渠道实付销售额是多少',
+  '销售额是多少',
+  '流量日志表一共有多少行记录',
 ]
 
 async function autosize() {
@@ -20,7 +18,7 @@ async function autosize() {
   const el = ta.value
   if (!el) return
   el.style.height = 'auto'
-  el.style.height = Math.min(el.scrollHeight, 108) + 'px'
+  el.style.height = Math.min(el.scrollHeight, 120) + 'px'
 }
 watch(question, autosize)
 
@@ -33,62 +31,90 @@ function submit() {
 <template>
   <div class="ask-form">
     <div class="cmd">
-      <span class="endpoint">POST <b>/ask</b></span>
+      <svg class="ask-icon" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true">
+        <circle cx="9" cy="9" r="6" />
+        <path d="m13.5 13.5 3.5 3.5" stroke-linecap="round" />
+      </svg>
       <textarea
+        id="ask-question"
         ref="ta"
         v-model="question"
+        aria-label="输入你想了解的数据问题"
         rows="1"
-        placeholder="用自然语言提问业务指标，例如：上个月各渠道实付销售额是多少"
+        placeholder="输入你想了解的数据问题，例如：上个月各渠道实付销售额是多少"
         @keydown.enter.exact.prevent="submit"
       />
       <BaseButton variant="primary" :disabled="disabled || !question.trim()" :loading="busy" @click="submit">
-        {{ busy ? '执行中' : '提问' }}
+        <svg v-if="!busy" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 8h10m-5-5 5 5-5 5" /></svg>
+        {{ busy ? '分析中' : '提问' }}
       </BaseButton>
     </div>
-    <div class="examples">
-      <span class="faint">试试：</span>
-      <button v-for="e in EXAMPLES" :key="e.q" class="chip" :class="e.kind" :disabled="disabled" @click="question = e.q">
-        <b>{{ e.label }}</b>{{ e.q }}
-      </button>
-      <span class="faint enter-hint"><span class="kbd">Enter</span> 提交 · <span class="kbd">Shift+Enter</span> 换行</span>
+
+    <div class="ask-foot">
+      <div class="examples">
+        <span class="examples-label">试试这样问</span>
+        <button
+          v-for="q in EXAMPLES"
+          :key="q"
+          type="button"
+          class="example-link"
+          :disabled="disabled"
+          @click="question = q"
+        >
+          {{ q }}
+        </button>
+      </div>
+      <span class="faint enter-hint"><kbd class="kbd">Enter</kbd> 发送 · <kbd class="kbd">Shift+Enter</kbd> 换行</span>
     </div>
   </div>
 </template>
 
 <style scoped>
-.ask-form { display: flex; flex-direction: column; gap: 10px; }
+.ask-form { display: grid; gap: 14px; }
 .cmd {
-  display: flex; align-items: flex-end; gap: 10px;
-  background: var(--panel); border: 1px solid var(--border-strong); border-radius: var(--radius-l);
-  padding: 10px 10px 10px 14px; box-shadow: var(--shadow);
-  transition: border-color .15s;
+  display: flex; gap: 14px; align-items: center;
+  padding: 14px 16px 14px 18px;
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-l);
+  box-shadow: var(--shadow);
+  transition: border-color var(--motion), box-shadow var(--motion);
 }
-.cmd:focus-within { border-color: var(--accent); }
-.endpoint {
-  display: flex; align-items: center; height: 36px; font-family: var(--mono); font-size: 12px;
-  color: var(--text-faint); white-space: nowrap;
+.cmd:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow);
 }
-.endpoint b { color: var(--cyan); font-weight: 600; }
+.ask-icon { flex: none; color: var(--text-faint); }
 .cmd textarea {
-  border: none; background: transparent; box-shadow: none; resize: none;
-  font-size: 14px; padding: 8px 0; min-height: 20px; line-height: 1.6; max-height: 108px;
+  flex: 1; min-height: 44px; max-height: 120px; resize: none;
+  padding: 9px 0; background: transparent; border: 0;
+  font-size: var(--text-body); line-height: 1.65;
 }
-.cmd textarea:focus { box-shadow: none; }
-.cmd :deep(.base-btn) { padding: 9px 22px; margin-bottom: 1px; }
-.examples { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12px; }
-.chip {
-  display: inline-flex; align-items: center; gap: 7px;
-  background: var(--panel); border: 1px solid var(--border); color: var(--text-dim);
-  border-radius: 999px; padding: 3px 13px; font-size: 12px; transition: border-color .15s, color .15s, background .15s;
+.cmd textarea:focus-visible { outline: none; }
+.cmd :deep(button) { min-height: 40px; padding-inline: 18px; flex: none; }
+.cmd :deep(.btn-primary:disabled) { color: var(--panel); background: var(--accent-hover); border-color: var(--accent-hover); opacity: .72; }
+.ask-foot {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 10px 16px; padding-inline: 2px;
 }
-.chip b {
-  font-family: var(--mono); font-size: 10px; padding: 0 6px; border-radius: 4px;
-  background: var(--card-2); color: var(--text-dim);
+.examples { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: var(--text-sm); }
+.examples-label { color: var(--text-faint); margin-right: 2px; }
+.example-link {
+  max-width: 100%; padding: 5px 12px; text-align: left;
+  font-size: var(--text-sm); line-height: 1.45;
+  color: var(--text-dim); background: var(--panel); border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  transition: border-color var(--motion), background-color var(--motion), color var(--motion);
 }
-.chip:hover:not(:disabled) { color: var(--text); border-color: var(--border-strong); background: var(--card); }
-.chip.warn b { color: var(--warn); }
-.chip.ok b { color: var(--ok); }
-.chip.accent b { color: var(--accent); }
-.chip:disabled { opacity: .5; cursor: not-allowed; }
-.enter-hint { margin-left: auto; }
+.example-link:hover:enabled {
+  border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent);
+}
+.enter-hint { font-size: var(--text-sm); line-height: 1.5; white-space: nowrap; }
+@media (max-width: 640px) {
+  .cmd { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 10px; padding: 12px 14px; }
+  .ask-icon { align-self: start; margin-top: 10px; }
+  .cmd textarea { grid-column: 2; min-height: 60px; padding: 6px 0; }
+  .cmd :deep(button) { grid-column: 1 / -1; justify-self: end; }
+  .enter-hint { display: none; }
+}
 </style>
