@@ -2,6 +2,33 @@
 # 说明：MinIO 在当前网络环境下镜像不可达，D1 先用本地磁盘存储适配器占位；
 #       网络恢复后取消下方注释即可无缝切换（app/infra/storage.py 是适配器，业务代码零改动）。
 # Langfuse 使用云免费额度（见 README 设计决策），不占本地资源。
+x-ask-environment: &ask-environment
+  PG_ADMIN_DSN: postgresql://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/ecommerce
+  PG_RO_DSN: postgresql://datacrew_ro:datacrew_ro_pwd@postgres:5432/ecommerce
+  REDIS_URL: redis://redis:6379/0
+  LLM_MODE: ${LLM_MODE:-mock}
+  APP_ENV: ${APP_ENV:-dev}
+  TENANT_READER_DSNS:
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  LLM_API_KEY:
+  LLM_BASE_URL:
+  LLM_MODEL:
+  LLM_SMALL_MODEL:
+  LLM_PROVIDER:
+  LLM_TEMPERATURE:
+  LLM_MAX_CONCURRENCY:
+  LLM_TIMEOUT_S:
+  ASK_WORKER_CONCURRENCY:
+  ASK_EVENT_STREAM_TTL_S:
+  ASK_EVENT_STREAM_MAXLEN:
+  ASK_WORKER_HEARTBEAT_S:
+  ASK_WORKER_STALE_S:
+  ASK_SSE_PING_S:
+  DIALOGUE_MEMORY_ENABLED:
+  DIALOGUE_MEMORY_TTL_S:
+  DIALOGUE_MEMORY_MAX_TURNS:
+  DIALOGUE_MEMORY_PG_FALLBACK:
+
 services:
   postgres:
     image: pgvector/pgvector:pg16
@@ -44,17 +71,31 @@ services:
     container_name: datacrew-app
     command: ["python", "-m", "app.main"]
     environment:
-      PG_ADMIN_DSN: postgresql://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/ecommerce
-      PG_RO_DSN: postgresql://datacrew_ro:datacrew_ro_pwd@postgres:5432/ecommerce
-      REDIS_URL: redis://redis:6379/0
-      LLM_MODE: ${LLM_MODE:-mock}
-      APP_ENV: ${APP_ENV:-dev}
-      DEV_DEMO_API_KEY_ENABLED: ${DEV_DEMO_API_KEY_ENABLED:-false}
-      TENANT_READER_DSNS:
+      <<: *ask-environment
       AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:-}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DEV_DEMO_API_KEY_ENABLED: ${DEV_DEMO_API_KEY_ENABLED:-false}
+      ASK_WORKER_EMBEDDED: ${ASK_WORKER_EMBEDDED:-false}
+    volumes:
+      - askstorage:/srv/data/storage
     ports:
       - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  ask-worker:
+    build: .
+    container_name: datacrew-ask-worker
+    command: ["python", "-m", "app.application.ask_worker"]
+    environment: *ask-environment
+    volumes:
+      - askstorage:/srv/data/storage
+    # 镜像的默认探针访问 API 端口，Worker 进程没有 HTTP 服务。
+    healthcheck:
+      disable: true
     depends_on:
       postgres:
         condition: service_healthy
@@ -102,6 +143,7 @@ services:
   #     - miniodata:/data
 
 volumes:
+  askstorage:
   pgdata:
   redisdata:
   # miniodata:

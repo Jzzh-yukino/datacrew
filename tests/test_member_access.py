@@ -38,7 +38,7 @@ def jwt_config(monkeypatch):
 
 
 @pytest.mark.usefixtures("jwt_config")
-async def test_login_isolates_pending_analysis_between_members(db_pools, monkeypatch) -> None:
+async def test_login_isolates_pending_analysis_between_members(api_lifespan, monkeypatch) -> None:
     monkeypatch.setattr(ask_service, "_graph", None)
     tenant = await admin_pool().fetchval(
         "SELECT id FROM iam.tenants WHERE reader_role = 'datacrew_ro'"
@@ -140,7 +140,7 @@ async def test_company_admin_invites_and_disables_analyst(db_pools) -> None:
 
 
 @pytest.fixture
-async def report_api(jwt_config):
+async def api_lifespan(jwt_config):
     async with app.router.lifespan_context(app):
         yield
 
@@ -213,7 +213,7 @@ async def test_reports_page_through_older_items_with_an_owner_bound_cursor() -> 
         await db.execute("DELETE FROM iam.members WHERE email = ANY($1::text[])", emails)
 
 
-@pytest.mark.usefixtures("report_api")
+@pytest.mark.usefixtures("api_lifespan")
 async def test_member_exports_the_selected_analysis_once(monkeypatch) -> None:
     monkeypatch.setattr(ask_service, "_graph", None)
     monkeypatch.setattr(get_settings(), "llm_mode", "mock")

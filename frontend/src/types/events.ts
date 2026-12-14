@@ -68,12 +68,36 @@ export interface ResultEvent {
 export interface ErrorEvent {
   event: 'error'
   message: string
-  code?: 'stale_card'
+  code?: 'stale_card' | 'worker_lost' | 'member_revoked'
+}
+
+export interface RunCreated {
+  run_id: string
+  status: string
+}
+
+export interface ActiveRun extends RunCreated {
+  kind: 'ask' | 'resume'
+  question?: string | null
+  created_at?: string
+}
+
+export interface AcceptedEvent extends RunCreated {
+  event: 'accepted'
+  question?: string
+}
+
+export interface CancelledEvent {
+  event: 'cancelled'
+  run_id?: string
+  message: string
 }
 
 export type PendingEvent = ClarificationEvent | ApprovalEvent | MetricConfirmationEvent
 
 export type AskEvent =
+  | AcceptedEvent
+  | CancelledEvent
   | NodeDoneEvent
   | PendingEvent
   | ResultEvent

@@ -16,7 +16,6 @@ from app.core.config import get_settings
 from app.infra.db import admin_pool
 from app.infra.dialogue_memory import (
     ensure_dialogue_memory_schema,
-    flush_dialogue_memory,
     load_dialogue_memory,
 )
 from scripts.manage_service_keys import bind_key
@@ -30,22 +29,23 @@ def event_loop_policy():
 
 
 @pytest.fixture
-async def client(db_pools, monkeypatch):
+async def client(monkeypatch):
     settings = get_settings()
     monkeypatch.setattr(settings, "llm_mode", "mock")
     monkeypatch.setattr(ask_service, "_graph", None)
     key = uuid4().hex
     account = await bind_key("datacrew_ro", f"test-{uuid4().hex}", key)
-    try:
+    async with app.router.lifespan_context(app):
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://test",
             headers={"X-API-Key": key},
         ) as client:
-            yield client
-    finally:
-        await flush_dialogue_memory()
-        await close_checkpointer()
-        await admin_pool().execute("DELETE FROM iam.service_accounts WHERE id = $1", account)
+            try:
+                yield client
+            finally:
+                await admin_pool().execute(
+                    "DELETE FROM iam.service_accounts WHERE id = $1", account,
+                )
 
 
 def sse_events(response: Response) -> list[dict]:

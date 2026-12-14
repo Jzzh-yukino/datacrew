@@ -2,6 +2,7 @@
 
 端点：
     GET  /health          探活（DB/Redis/存储）
+    POST /ask/runs        创建后台问数任务，按 run_id 订阅、续看或取消
     POST /ask             问数（SSE 流式返回节点进度/澄清/审批/结果）
     GET  /ask/pending     查询当前会话的待确认事项
     POST /ask/discard     放弃当前会话的待确认事项
@@ -21,24 +22,36 @@ from contextlib import aclosing, asynccontextmanager, suppress
 from typing import Annotated
 from uuid import UUID
 
-from anyio import CancelScope
 from asyncpg import Pool
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
-from starlette.types import Send
 
 from app.agents.state import MetricDecision
-from app.agents.supervisor import close_checkpointer
-from app.api.auth import Principal, PrincipalAuth, ServiceAuth
+from app.api.auth import Member, Principal, PrincipalAuth, ServiceAuth
 from app.api.auth import router as auth_router
 from app.api.reports import router as reports_router
-from app.application.ask_service import STALE_CARD, ask, discard_pending, pending_card, resume
+from app.application.ask_run_service import (
+    QueueUnavailableError,
+    RunConflictError,
+    RunNotFoundError,
+    RunOwner,
+    cancel_run,
+    create_ask_run,
+    create_resume_run,
+    ensure_ask_runs_schema,
+    event_cursor,
+    get_active_run,
+    get_run_for_scope,
+    stream_run_events,
+)
+from app.application.ask_service import STALE_CARD, close_ask_graph, discard_pending, pending_card
+from app.application.ask_worker import run_ask_worker
 from app.core.config import get_settings
 from app.core.logging import get_logger, setup_logging
 from app.infra.cache import close_redis, token_bucket
 from app.infra.cache import healthcheck as redis_health
-from app.infra.db import close_pools, init_pools, reader_scope, tenant_reader
+from app.infra.db import close_pools, init_pools, tenant_reader
 from app.infra.db import healthcheck as pg_health
 from app.infra.dialogue_memory import (
     ensure_dialogue_memory_schema,
@@ -68,12 +81,26 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # 记忆表幂等创建（已存在则 no-op）：老库/CI 库不必手工跑 DDL 就能获得记忆能力
     await ensure_memory_schema()
     await ensure_dialogue_memory_schema()
+    await ensure_ask_runs_schema()
+    stop = asyncio.Event()
+    worker = None
+    if get_settings().ask_worker_embedded:
+        worker = asyncio.create_task(run_ask_worker(stop))
     log.info("api.started")
     cache_cleanup = asyncio.create_task(_prune_sql_cache_periodically())
     report_dispatch = asyncio.create_task(dispatch_reports())
     try:
         yield
     finally:
+        if worker:
+            stop.set()
+            try:
+                await asyncio.wait_for(worker, timeout=10.0)
+            except TimeoutError:
+                log.warning("api.ask_worker_shutdown_timeout")
+                worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker
         cache_cleanup.cancel()
         report_dispatch.cancel()
         with suppress(asyncio.CancelledError):
@@ -82,7 +109,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             await report_dispatch
         await flush_dialogue_memory()
         await close_pools()
-        await close_checkpointer()
+        await close_ask_graph()
         await close_redis()
         shutdown_observability()
         log.info("api.stopped")
@@ -153,51 +180,98 @@ async def health() -> dict:
     return {"ok": ok, "postgres": pg, "redis": redis_ok, "storage": storage_ok}
 
 
-def _sse(event: dict) -> str:
-    """SSE 帧：event: <type> + data: <json>。"""
-    return f"event: {event['event']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+SubmissionAuth = Annotated[Principal, Depends(rate_limit)]
 
 
-class _AskStream(StreamingResponse):
-    def __init__(self, events: AsyncGenerator[str, None]) -> None:
-        super().__init__(events, media_type="text/event-stream")
-        self._events = events
+@app.exception_handler(RunNotFoundError)
+async def run_not_found(_request: Request, _exc: RunNotFoundError) -> JSONResponse:
+    return JSONResponse({"detail": "问数任务不存在"}, status_code=404)
 
-    async def stream_response(self, send: Send) -> None:
-        try:
-            await super().stream_response(send)
-        finally:
-            # 客户端断开时也要结束图执行并释放会话锁。
-            with CancelScope(shield=True):
-                await self._events.aclose()
+
+@app.exception_handler(QueueUnavailableError)
+async def queue_unavailable(_request: Request, exc: QueueUnavailableError) -> JSONResponse:
+    return JSONResponse({"detail": exc.detail}, status_code=503)
+
+
+@app.exception_handler(RunConflictError)
+async def run_conflict(_request: Request, exc: RunConflictError) -> JSONResponse:
+    return JSONResponse(
+        {"detail": exc.detail, "active_run_id": exc.active_run_id}, status_code=409,
+    )
+
+
+def _sse(event: dict, sid: str | None = None, *, legacy: bool = False) -> str:
+    name = f"event: {event['event']}\n"
+    identifier = f"id: {sid}\n" if sid else ""
+    # 旧客户端按 event: 前缀识别进度帧。
+    fields = name + identifier if legacy else identifier + name
+    return f"{fields}data: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+
+def _stream(
+    run_id: UUID, scope: str, cursor: str | None = None, *, legacy: bool = False,
+) -> StreamingResponse:
+    async def frames() -> AsyncGenerator[str, None]:
+        async with aclosing(stream_run_events(run_id, scope, cursor)) as events:
+            async for sid, event in events:
+                if event is None:
+                    yield ": ping\n\n"
+                elif not legacy or event["event"] != "accepted":
+                    yield _sse(event, sid, legacy=legacy)
+
+    return StreamingResponse(
+        frames(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/ask/runs", status_code=202)
+async def submit_ask(request: Request, identity: SubmissionAuth) -> dict:
+    body = await request.json()
+    question = body.get("question")
+    session_id = body.get("session_id") or "default"
+    if not isinstance(question, str) or not question.strip():
+        raise HTTPException(status_code=400, detail="question is required")
+    question = question.strip()
+    if len(question) > MAX_QUESTION_LEN:
+        raise HTTPException(status_code=400, detail=f"question too long (max {MAX_QUESTION_LEN})")
+    await _ask_identity(identity, session_id)
+    return await create_ask_run(question, session_id, _run_owner(identity))
+
+
+@app.get("/ask/runs/active")
+async def active_run(
+    identity: PrincipalAuth, response: Response, session_id: str = "default",
+) -> dict | None:
+    await _ask_identity(identity, session_id)
+    response.headers["Cache-Control"] = "no-store"
+    return await get_active_run(session_id, identity.scope)
+
+
+@app.get("/ask/runs/{run_id}/events")
+async def run_events(run_id: UUID, request: Request, identity: PrincipalAuth) -> StreamingResponse:
+    # 必须在 StreamingResponse 发送 HTTP 200 之前校验归属和游标。
+    await get_run_for_scope(run_id, identity.scope)
+    try:
+        cursor = event_cursor(request.headers.get("Last-Event-ID"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _stream(run_id, identity.scope, cursor)
+
+
+@app.post("/ask/runs/{run_id}/cancel")
+async def cancel_endpoint(run_id: UUID, identity: PrincipalAuth) -> dict:
+    return await cancel_run(run_id, identity.scope)
 
 
 @app.post("/ask")
-async def ask_endpoint(
-    request: Request, identity: Annotated[Principal, Depends(rate_limit)],
-) -> StreamingResponse:
-    """问数入口（SSE）。body: {"question": "...", "session_id": "..."}"""
-    body = await request.json()
-    question = (body.get("question") or "").strip()
-    session_id = body.get("session_id") or "default"
-    if not question:
-        raise HTTPException(status_code=400, detail="question is required")
-    if len(question) > MAX_QUESTION_LEN:
-        raise HTTPException(status_code=400, detail=f"question too long (max {MAX_QUESTION_LEN})")
-
-    pool, scope, session_id = await _ask_identity(identity, session_id)
-
-    async def gen() -> AsyncGenerator[str, None]:
-        try:
-            with reader_scope(pool):
-                async with aclosing(ask(question, session_id, scope)) as events:
-                    async for event in events:
-                        yield _sse(event)
-        except Exception as e:  # 兜底：任何未预期错误都以 SSE 错误事件返回，不挂断连接
-            log.exception("ask.failed")
-            yield _sse({"event": "error", "message": str(e)})
-
-    return _AskStream(gen())
+async def ask_endpoint(request: Request, identity: SubmissionAuth) -> StreamingResponse:
+    try:
+        run = await submit_ask(request, identity)
+    except RunConflictError as exc:
+        event = {"event": "error", "status": "failed", "message": exc.detail}
+        return StreamingResponse(iter([_sse(event)]), media_type="text/event-stream")
+    return _stream(UUID(run["run_id"]), identity.scope, legacy=True)
 
 
 @app.get("/ask/pending")
@@ -224,11 +298,9 @@ async def discard_endpoint(
     return Response(status_code=204)
 
 
-@app.post("/ask/resume")
-async def resume_endpoint(
-    request: Request, identity: Annotated[Principal, Depends(rate_limit)],
-) -> StreamingResponse:
-    """按卡片编号恢复澄清、查询审批或口径确认，结果通过 SSE 返回。"""
+@app.post("/ask/runs/resume", status_code=202)
+async def submit_resume(request: Request, identity: SubmissionAuth) -> dict:
+    """新旧恢复端点共用卡片校验，执行时再在会话锁内复核。"""
     body = await request.json()
     session_id = body.get("session_id") or "default"
     if "value" not in body:
@@ -236,8 +308,8 @@ async def resume_endpoint(
     card_id = body.get("card_id")
     if not isinstance(card_id, str) or not card_id:
         raise HTTPException(status_code=400, detail="card_id is required")
-    pool, scope, session_id = await _ask_identity(identity, session_id)
-    pending = await pending_card(session_id, scope)
+    _, scope, session_key = await _ask_identity(identity, session_id)
+    pending = await pending_card(session_key, scope)
     if pending is None or pending["card_id"] != card_id:
         raise HTTPException(status_code=409, detail=STALE_CARD)
     value = body["value"]
@@ -258,19 +330,31 @@ async def resume_endpoint(
     ):
         raise HTTPException(status_code=400, detail='审批中断需要 {"approved": true/false} 对象')
 
-    async def gen() -> AsyncGenerator[str, None]:
-        try:
-            with reader_scope(pool):
-                async with aclosing(
-                    resume(session_id, value, scope, card_id=card_id)
-                ) as events:
-                    async for event in events:
-                        yield _sse(event)
-        except Exception as e:
-            log.exception("resume.failed")
-            yield _sse({"event": "error", "message": str(e)})
+    return await create_resume_run(
+        session_id, card_id, value, _run_owner(identity),
+        original_question=pending.get("original_question"),
+    )
 
-    return _AskStream(gen())
+
+@app.post("/ask/resume")
+async def resume_endpoint(request: Request, identity: SubmissionAuth) -> StreamingResponse:
+    try:
+        run = await submit_resume(request, identity)
+    except RunConflictError as exc:
+        event = {"event": "error", "status": "failed", "message": exc.detail}
+        return StreamingResponse(iter([_sse(event, legacy=True)]), media_type="text/event-stream")
+    return _stream(UUID(run["run_id"]), identity.scope, legacy=True)
+
+
+def _run_owner(identity: Principal) -> RunOwner:
+    member = isinstance(identity, Member)
+    return RunOwner(
+        scope=identity.scope,
+        tenant_id=identity.tenant_id,
+        reader_role=identity.reader_role,
+        principal_type="member" if member else "service",
+        member_id=identity.id if member else None,
+    )
 
 
 async def _ask_identity(

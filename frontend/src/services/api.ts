@@ -3,10 +3,10 @@
 // 界面可直接改（localStorage 持久化），不需要重新构建。
 // 图表经 fetch 拿 blob，因为 <img src> 带不了自定义头。
 import { createSseParser, type SseFrame } from './sse'
-import type { AskEvent, MetricDecision, PendingEvent } from '@/types/events'
+import type { ActiveRun, AskEvent, MetricDecision, PendingEvent, RunCreated } from '@/types/events'
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(public status: number, message: string, public active_run_id?: string) {
     super(message)
     this.name = 'ApiError'
   }
@@ -98,6 +98,12 @@ export async function* postSse(
     body: JSON.stringify(body),
     signal,
   })
+  yield* readSse(res)
+}
+
+async function* readSse(
+  res: Response, onId?: (id: string) => void, onPing?: () => void,
+): AsyncGenerator<AskEvent> {
   if (!res.ok || !res.body) {
     throw new ApiError(res.status, await safeText(res))
   }
@@ -113,9 +119,10 @@ export async function* postSse(
     } catch {
       return // 非 JSON 帧（心跳/注释）忽略
     }
+    if (frame.id) onId?.(frame.id)
     // datacrew 帧带 event: 头；没有时退回 payload.event
     queue.push({ ...payload, event: frame.event ?? payload.event } as AskEvent)
-  })
+  }, onPing)
 
   // 朴素 read 循环：解析器是同步的，一个块里的多帧在同一轮 yield 完，块间靠 read() 天然同步。
   // 曾经的坑（线上事故，2026-10-03 实机复现）：初版用 wake/notify 做"跨块信号量"——
@@ -139,6 +146,90 @@ export async function* postSse(
     }
   } finally {
     reader.cancel().catch(() => undefined)
+  }
+}
+
+async function runRequest<T>(
+  path: string, credential: Credential, init: RequestInit,
+): Promise<T> {
+  const res = await fetch(API_BASE + '/ask/runs' + path, {
+    ...init, headers: authHeaders(credential),
+  })
+  if (!res.ok) {
+    const text = await safeText(res)
+    let body: { detail?: string; active_run_id?: string } = {}
+    try {
+      body = JSON.parse(text) ?? {}
+    } catch { /* 代理也可能返回纯文本 */ }
+    throw new ApiError(res.status, body.detail ?? text, body.active_run_id)
+  }
+  return res.json()
+}
+
+export function createAskRun(
+  question: string, sessionId: string, credential: Credential, signal?: AbortSignal,
+): Promise<RunCreated> {
+  return runRequest('', credential, {
+    method: 'POST', body: JSON.stringify({ question, session_id: sessionId }), signal,
+  })
+}
+
+export function createResumeRun(
+  sessionId: string, cardId: string, value: string | { approved: boolean } | MetricDecision,
+  credential: Credential, signal?: AbortSignal,
+): Promise<RunCreated> {
+  return runRequest('/resume', credential, {
+    method: 'POST', body: JSON.stringify({ session_id: sessionId, card_id: cardId, value }), signal,
+  })
+}
+
+export function getActiveRun(
+  sessionId: string, credential: Credential, signal?: AbortSignal,
+): Promise<ActiveRun | null> {
+  const query = new URLSearchParams({ session_id: sessionId })
+  return runRequest('/active?' + query, credential, { method: 'GET', signal })
+}
+
+export function cancelAskRun(runId: string, credential: Credential): Promise<RunCreated> {
+  return runRequest(`/${encodeURIComponent(runId)}/cancel`, credential, { method: 'POST' })
+}
+
+type SubscribeOptions = {
+  lastEventId?: string
+  signal?: AbortSignal
+  onPing?: () => void
+  maxReconnects?: number
+}
+
+const terminalEvents = new Set([
+  'result', 'error', 'cancelled', 'clarification', 'approval', 'metric_confirmation',
+])
+
+export async function* subscribeRunEvents(
+  runId: string, credential: Credential, options: SubscribeOptions = {},
+): AsyncGenerator<AskEvent> {
+  const { signal, onPing, maxReconnects = 3 } = options
+  let cursor = options.lastEventId
+  for (let retry = 0; ; retry++) {
+    signal?.throwIfAborted()
+    const headers = authHeaders(credential)
+    if (cursor) headers['Last-Event-ID'] = cursor
+    try {
+      const res = await fetch(API_BASE + `/ask/runs/${encodeURIComponent(runId)}/events`, {
+        method: 'GET', headers, signal,
+      })
+      for await (const event of readSse(res, id => { cursor = id }, onPing)) {
+        yield event
+        if (terminalEvents.has(event.event)) return
+      }
+      throw new Error('连接中断，未收到终态事件')
+    } catch (error) {
+      if (signal?.aborted || (error as Error)?.name === 'AbortError' || retry >= maxReconnects
+        || (error instanceof ApiError && error.status >= 400 && error.status < 500)) {
+        throw error
+      }
+      await new Promise(resolve => setTimeout(resolve, 200 * 2 ** retry))
+    }
   }
 }
 

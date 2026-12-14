@@ -27,6 +27,17 @@ describe('parseFrame', () => {
 })
 
 describe('createSseParser（网络切帧鲁棒性）', () => {
+  it('跨块解析 id 和独立注释心跳，事件内的注释不另报心跳', () => {
+    const frames: SseFrame[] = []
+    const comments: string[] = []
+    const parser = createSseParser(frame => frames.push(frame), text => comments.push(text))
+    parser.feed(': pi')
+    parser.feed('ng\r\n\r')
+    parser.feed('\nid: 123-4\n: ignored\nevent: result\ndata: {}\n\n')
+    expect(comments).toEqual(['ping'])
+    expect(frames).toEqual([{ id: '123-4', event: 'result', data: '{}' }])
+  })
+
   it('整帧一次喂入', () => {
     const frames = collect(['event: node_done\ndata: {"node":"sql_generator"}\n\n'])
     expect(frames).toHaveLength(1)

@@ -235,6 +235,8 @@ def test_company_order_counts_are_isolated(mcp: McpStdio, monkeypatch) -> None:
             db.execute("DELETE FROM biz.orders WHERE channel = %s", (tag,))
             db.execute("DELETE FROM biz.users WHERE name = %s", (tag,))
             if tenant_id is not None:
+                if db.execute("SELECT to_regclass('mem.ask_runs')").fetchone()[0]:
+                    db.execute("DELETE FROM mem.ask_runs WHERE tenant_id = %s", (tenant_id,))
                 db.execute("DELETE FROM iam.tenants WHERE id = %s", (tenant_id,))
             db.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
 

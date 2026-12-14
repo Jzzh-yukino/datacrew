@@ -15,7 +15,7 @@ from langgraph.graph import END
 from langgraph.types import Command, StateSnapshot
 
 from app.agents.query_planner import city_followup_target, city_order_count_question
-from app.agents.supervisor import build_production_graph
+from app.agents.supervisor import build_production_graph, close_checkpointer
 from app.core.logging import get_logger
 from app.infra.db import session_turn_lock
 from app.infra.dialogue_memory import (
@@ -32,6 +32,14 @@ STALE_CARD = "待确认事项已结束或已变更，请刷新并核对待确认
 
 _graph = None
 _graph_lock = asyncio.Lock()
+
+
+async def close_ask_graph() -> None:
+    """池关闭后不可复用旧图和可能已绑定上一事件循环的锁。"""
+    global _graph, _graph_lock
+    _graph = None
+    _graph_lock = asyncio.Lock()
+    await close_checkpointer()
 
 
 async def _get_graph():

@@ -1,13 +1,17 @@
 import { computed, ref, onScopeDispose, watch } from 'vue'
 import { askReducer, initialState, type AskState } from '@/services/reducer'
 import {
-  askStream, resumeStream, getPending, discardPending, loginMember, ApiError,
+  createAskRun, createResumeRun, subscribeRunEvents,
+  discardPending, loginMember, ApiError,
   type AnalysisSelection, type MemberCredential,
 } from '@/services/api'
+import {
+  createRunCancelTracker, recoverSessionWork, resolveSubmittedRun,
+} from '@/services/askRun'
 import { createRound, type Round, type Settlement } from '@/services/round'
 import { getSessionId, setSessionId, onSessionChange } from '@/services/session'
 import { useHealth } from '@/composables/useHealth'
-import type { AskEvent, MetricDecision } from '@/types/events'
+import type { RunCreated, MetricDecision } from '@/types/events'
 
 // Vue 薄接线层：轮次生命周期/健康状态都在 services/ 的纯模块里（有单测锁行为）。
 // 这里只做三件事：把事件喂给 reducer、把轮次终态映射成 reducer 动作、把 SSE 接上 fetch。
@@ -36,6 +40,8 @@ export function useAsk() {
   let round: Round | null = null
   let pendingRequest: AbortController | undefined
   const running = ref(false)
+  const activeRunId = ref<string | null>(null)
+  const runCancel = createRunCancelTracker()
   const recoveringPending = ref(false)
   const errorMessage = ref('')
   const apiKey = ref(loadApiKey())
@@ -81,9 +87,15 @@ export function useAsk() {
     pendingRequest = request
     recoveringPending.value = true
     try {
-      const card = await getPending(sessionId.value, credential.value, request.signal)
-      if (!request.signal.aborted && card) {
-        state.value = askReducer(state.value, { type: 'event', ev: card })
+      const recovered = await recoverSessionWork(sessionId.value, credential.value, request.signal)
+      if (request.signal.aborted) return
+      if (recovered.kind === 'active') {
+        state.value = askReducer(state.value, { type: 'start', question: recovered.run.question ?? '' })
+        void run(recovered.run)
+        return
+      }
+      if (recovered.kind === 'pending') {
+        state.value = askReducer(state.value, { type: 'event', ev: recovered.card })
       }
     } catch (error) {
       if (!request.signal.aborted && !(error instanceof ApiError && error.status === 401)) {
@@ -112,6 +124,8 @@ export function useAsk() {
       state.value = askReducer(state.value, { type: 'cancel' })
     }
     running.value = false
+    activeRunId.value = null
+    runCancel.clear()
     round = null
   }
 
@@ -121,15 +135,23 @@ export function useAsk() {
     await refreshPending()
   }
 
-  async function run(gen: AsyncGenerator<AskEvent>): Promise<void> {
+  async function run(submission: Promise<RunCreated> | RunCreated): Promise<void> {
     running.value = true
     errorMessage.value = ''
-    const r = round
+    const r = newRound()
     const sourceSession = sessionId.value
-    if (!r) return
+    const owner = credential.value
     r.arm()
     try {
-      for await (const ev of gen) {
+      const { runId, attached } = await resolveSubmittedRun(submission)
+      if (attached && !r.settled) {
+        // 订阅另一标签页已提交的问题，等待 accepted 恢复原文。
+        state.value = askReducer(state.value, { type: 'start', question: '' })
+      }
+      if (!runCancel.bind(r, runId, owner)) return
+      activeRunId.value = runId
+      const events = subscribeRunEvents(runId, owner, { signal: r.signal, onPing: r.arm })
+      for await (const ev of events) {
         if (r.settled) return // 已被取消/超时收口：迟到的事件不再改状态
         if (ev.event === 'error' && ev.code === 'stale_card') {
           await reloadChangedCard()
@@ -143,7 +165,7 @@ export function useAsk() {
         }
         r.arm() // 每个事件都是"活着"的证据，重置 deadline
       }
-      if (r.settled !== 'cancelled' && state.value.phase === 'running') {
+      if (!r.settled && state.value.phase === 'running') {
         fail('连接中断：流已结束但未收到终态事件。请重试或检查后端')
       }
     } catch (e) {
@@ -176,16 +198,14 @@ export function useAsk() {
     if (running.value || recoveringPending.value || state.value.pending) return
     analysisSelection.value = null
     state.value = askReducer(state.value, { type: 'start', question })
-    const r = newRound()
-    return run(askStream(question, sessionId.value, credential.value, r.signal))
+    return run(createAskRun(question, sessionId.value, credential.value))
   }
 
   function resumePending(value: string | { approved: boolean } | MetricDecision) {
     const card = state.value.pending
     if (running.value || !card) return
     state.value = askReducer(state.value, { type: 'resume' })
-    const r = newRound()
-    return run(resumeStream(sessionId.value, card.card_id, value, credential.value, r.signal))
+    return run(createResumeRun(sessionId.value, card.card_id, value, credential.value))
   }
 
   function answerClarification(answer: string) {
@@ -226,11 +246,15 @@ export function useAsk() {
 
   // 取消：同步收口（round.cancel 不等 abort 传播，tests/round.test.ts 锁死）
   function cancel() {
+    runCancel.cancel(round)
     round?.cancel()
   }
 
   function reset() {
-    cancel()
+    // 切换会话、身份或卸载时只断开订阅。
+    runCancel.clear()
+    round?.cancel()
+    activeRunId.value = null
     state.value = askReducer(state.value, { type: 'reset' })
     analysisSelection.value = null
     errorMessage.value = ''
@@ -238,7 +262,7 @@ export function useAsk() {
   }
 
   return {
-    state, running, recoveringPending, errorMessage, apiKey, setApiKey,
+    state, running, activeRunId, recoveringPending, errorMessage, apiKey, setApiKey,
     member, credential, signIn, signOut, analysisSelection,
     sessionId, setSessionId: setSessionIdValue,
     healthState, healthDown, probeNow,

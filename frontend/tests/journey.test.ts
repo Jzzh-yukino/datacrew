@@ -23,7 +23,7 @@ const RESUME_CHUNKS = [
   frame('result', '"summary":"app 渠道占比最高。","sql":"SELECT 1","columns":["c"],"rows":[["1"]],"row_count":1'),
 ]
 
-// 可控后端：健康灯可开关；/ask 与 /ask/resume 按块交付真实帧
+// 可控后端：健康灯可开关，提交任务后订阅对应事件流
 function stubBackend(opts: {
   healthOk: () => boolean
   askChunks?: string[]
@@ -34,12 +34,17 @@ function stubBackend(opts: {
   const fetch = vi.fn(async (url: string, _init?: RequestInit) => {
     const u = String(url)
     if (u.endsWith('/health')) return { ok: opts.healthOk() }
+    if (u.includes('/ask/runs/active?')) return { ok: true, json: async () => null }
     if (u.includes('/ask/pending?')) return { ok: true, json: async () => opts.pending?.() ?? null }
     if (u.endsWith('/ask/discard')) return { ok: true, status: 204 }
-    if (u.endsWith('/ask/resume') && opts.resumeStatus === 409) {
+    if (u.endsWith('/ask/runs/resume') && opts.resumeStatus === 409) {
       return { ok: false, status: 409, text: async (): Promise<string> => '待确认事项已结束或已变更' }
     }
-    const chunks = u.endsWith('/ask/resume') ? RESUME_CHUNKS : (opts.askChunks ?? ASK_CHUNKS)
+    if (u.endsWith('/ask/runs') || u.endsWith('/ask/runs/resume')) {
+      const id = u.endsWith('/resume') ? 'resume-1' : 'ask-1'
+      return { ok: true, json: async () => ({ run_id: id, status: 'queued' }) }
+    }
+    const chunks = u.endsWith('/resume-1/events') ? RESUME_CHUNKS : (opts.askChunks ?? ASK_CHUNKS)
     let i = 0
     return {
       ok: true,
@@ -140,7 +145,7 @@ describe('AskView 旅程', () => {
 
       await vi.waitFor(() => expect(w.text()).toContain('SELECT 2'))
       expect(w.text()).toContain('待确认事项已结束或已变更')
-      const submissions = fetch.mock.calls.filter(([url]) => url.endsWith('/ask/resume'))
+      const submissions = fetch.mock.calls.filter(([url]) => url.endsWith('/ask/runs/resume'))
       expect(submissions).toHaveLength(1)
       expect(JSON.parse(String(submissions[0][1]?.body))).toMatchObject({
         card_id: 'approval-1', value: { approved: true },
@@ -174,7 +179,7 @@ describe('AskView 旅程', () => {
     await button.trigger('click')
     await vi.waitFor(() => expect(w.text()).toContain('查询完成'))
 
-    const sent = fetch.mock.calls.find(([url]) => url.endsWith('/ask/resume'))
+    const sent = fetch.mock.calls.find(([url]) => url.endsWith('/ask/runs/resume'))
     expect(JSON.parse(String(sent?.[1]?.body))).toMatchObject({
       card_id: 'metric-1',
       value: { draft_id: draft.draft_id, version: draft.version,

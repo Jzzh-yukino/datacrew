@@ -23,8 +23,9 @@ RUN apt-get update \
 
 COPY app ./app
 COPY eval ./eval
+COPY deploy/postgres/init/11_ask_runs.sql ./deploy/postgres/init/11_ask_runs.sql
 
-RUN useradd --create-home --uid 1000 datacrew && chown -R datacrew:datacrew /srv
+RUN useradd --create-home --uid 1000 datacrew && mkdir -p /srv/data/storage && chown -R datacrew:datacrew /srv
 USER datacrew
 
 EXPOSE 8000

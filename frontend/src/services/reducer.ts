@@ -58,6 +58,10 @@ const PENDING_PHASE = {
 
 function applyEvent(state: AskState, ev: AskEvent): AskState {
   switch (ev.event) {
+    case 'accepted':
+      return { ...state, phase: 'running', question: state.question || ev.question || '' }
+    case 'cancelled':
+      return { ...state, phase: 'cancelled', pending: undefined }
     case 'node_done': {
       const e = ev as NodeDoneEvent
       // 同一节点可能一轮出现多次（重试/自愈），时间线保留全量——它就是排查询链

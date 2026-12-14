@@ -41,6 +41,15 @@ class Settings(BaseSettings):
     # ---- Redis ----
     redis_url: str = "redis://localhost:6379/0"
 
+    # ---- Ask Worker ----
+    ask_worker_embedded: bool = True
+    ask_worker_concurrency: int = Field(default=8, ge=1)
+    ask_event_stream_ttl_s: int = Field(default=1800, ge=1)
+    ask_event_stream_maxlen: int = Field(default=200, ge=1)
+    ask_worker_heartbeat_s: float = Field(default=5.0, gt=0)
+    ask_worker_stale_s: float = Field(default=30.0, gt=0)
+    ask_sse_ping_s: float = Field(default=10.0, gt=0)
+
     # ---- 对象存储（适配器模式：local / minio 可切换）----
     # local：本地磁盘（当前网络环境 MinIO 镜像不可达时的默认选择）
     # minio：网络恢复后在 .env 改此值即可，业务代码零改动
