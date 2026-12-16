@@ -49,7 +49,7 @@ async def main(key: str) -> None:
         assert r.status_code == 401, f"错 key 应 401，实际 {r.status_code}"
         print("1. 鉴权 401 x2 通过")
 
-        # 2. 正常问数（SSE 四节点流式）
+        # 2. 正常问数（SSE 五节点流式：含 verifier 语义核验）
         async with c.stream(
             "POST", "/ask",
             json={"question": "上个月有多少下单用户", "session_id": f"{session}-normal"},
@@ -59,8 +59,10 @@ async def main(key: str) -> None:
         result = _show(events)
         assert result and result["row_count"] >= 1, "问数应有结果"
         nodes = [e["data"]["node"] for e in events if e["event"] == "node_done"]
-        assert nodes == ["schema_curator", "sql_generator", "executor", "insight_writer"]
-        print("2. 问数四节点流式通过")
+        assert nodes == [
+            "schema_curator", "sql_generator", "executor", "verifier", "insight_writer",
+        ]
+        print("2. 问数五节点流式通过")
 
         # 3. 澄清流：歧义 -> 中断 -> 恢复 -> 自愈 -> 结果
         async with c.stream(

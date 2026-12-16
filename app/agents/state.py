@@ -1,7 +1,7 @@
 """Agent 状态定义：多 Agent 之间唯一的数据契约。
 
 设计原则（面试可讲）：
-1. 状态即契约：四个 Agent 只通过状态字段通信，不直接互相调用 —— 可单测、可替换
+1. 状态即契约：各节点只通过状态字段通信，不直接互相调用 —— 可单测、可替换
 2. 每步产物落字段：schema_context / sql / sql_result / insight 各自独立，
    任何一步失败都能从状态里看到"断在哪"
 3. trace 记录每步耗时与工具调用：成本核算与压测报告的数据源
@@ -76,6 +76,17 @@ class CityOrderCountFocus(TypedDict):
     group_by_channel: bool
 
 
+CrossCheck = Literal["agreed", "divergent", "single", "deterministic"]
+
+
+class VerificationInfo(TypedDict):
+    confidence: Literal["high", "medium", "low"]
+    consistency: Literal[CrossCheck, "arbitrated"]
+    sql_explanation: str | None
+    verdict: Literal["passed", "arbitrated", "degraded", "skipped"]
+    warning: str | None
+
+
 class AgentState(TypedDict, total=False):
     # ---- 输入 ----
     question: str
@@ -97,11 +108,18 @@ class AgentState(TypedDict, total=False):
     sql_origin: Literal["controlled_compiler", "controlled_cache", "free_sql"] | None
     sql_cache_key: str | None
     sql_reasoning: str | None
+    candidate_sql: str | None
 
     # ---- Executor 产物 ----
     sql_result: dict[str, Any] | None
+    candidate_result: dict[str, Any] | None
+    cross_check: CrossCheck | None
     last_error: str | None
     retry_count: int
+
+    # ---- Verifier 产物 ----
+    verifier_retries: int
+    verification: VerificationInfo | None
 
     # ---- 人工审批 ----
     approval: Approval | None

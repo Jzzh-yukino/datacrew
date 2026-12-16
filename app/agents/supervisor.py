@@ -1,11 +1,8 @@
 """Supervisor 状态机：LangGraph 编排问数、澄清、口径确认、查询自愈和审批。
 
 状态机全景：
-    START -> schema_curator -> sql_generator -> executor --+
-                        ^                      |             |
-                        |              (错误回灌 自愈)       | (ok)
-                        +----------------------+             v
-                                                       insight_writer -> END
+    START -> schema_curator -> sql_generator -> executor -> verifier -> insight_writer -> END
+    executor / verifier --(执行错误或语义偏差，仍可重试)--> sql_generator
     executor --(重试耗尽/用户拒绝)--> END(failed)
     schema_curator --(元数据类问题)--> END(refused：拒答话术走 result.summary)
 
@@ -14,6 +11,7 @@
     2. 自愈：executor 错误 -> 条件边回到 sql_generator（错误回灌），最多 3 轮
     3. 审批：executor 内 interrupt() —— 大表无过滤查询暂停，人工批准后带 approved 重跑
     4. 口径确认：metric_confirmation 内 interrupt() —— 展示草案，暂停 SQL 生成
+    5. 语义核验：verifier 可回灌一次语义偏差，预算耗尽时带警告继续解读
 
 为什么用 LangGraph 而不是自己写 while 循环（面试可讲）：
     - interrupt/resume 是框架原语：human-in-the-loop 不用自己造协程状态保存
@@ -35,12 +33,13 @@ from app.agents.nodes import (
     sql_generator_node,
 )
 from app.agents.state import AgentState
+from app.agents.verifier import verifier_node
 from app.core.config import get_settings
 from app.core.logging import get_logger
 
 log = get_logger(__name__)
 
-Route = Literal["sql_generator", "insight_writer", "__end__"]
+Route = Literal["sql_generator", "verifier", "__end__"]
 CuratorRoute = Literal["sql_generator", "metric_confirmation", "__end__"]
 
 
@@ -62,13 +61,17 @@ def _route_after_metric_confirmation(state: AgentState) -> CuratorRoute:
 
 
 def _route_after_executor(state: AgentState) -> Route:
-    """executor 之后的条件路由：失败终态 / 自愈回炉 / 进入解读。"""
+    """executor 之后的条件路由：失败终态 / 自愈回炉 / 进入核验。"""
     if state.get("status") == "failed":
         return END
     if state.get("last_error"):
         # 错误回灌自愈（retry_count 已达上限时 executor 已直接置 failed）
         return "sql_generator"
-    return "insight_writer"
+    return "verifier"
+
+
+def _route_after_verifier(state: AgentState) -> Literal["sql_generator", "insight_writer"]:
+    return "sql_generator" if state.get("last_error") else "insight_writer"
 
 
 def build_graph(checkpointer=None):
@@ -84,6 +87,7 @@ def build_graph(checkpointer=None):
         # 节点级重试：瞬时故障（LLM 超时/限流）由框架重试，与 tenacity 的应用层重试互补
         retry_policy=RetryPolicy(max_attempts=2),
     )
+    builder.add_node("verifier", verifier_node)
     builder.add_node("insight_writer", insight_writer_node)
 
     builder.add_edge(START, "schema_curator")
@@ -101,7 +105,12 @@ def build_graph(checkpointer=None):
     builder.add_conditional_edges(
         "executor",
         _route_after_executor,
-        {"sql_generator": "sql_generator", "insight_writer": "insight_writer", END: END},
+        {"sql_generator": "sql_generator", "verifier": "verifier", END: END},
+    )
+    builder.add_conditional_edges(
+        "verifier",
+        _route_after_verifier,
+        {"sql_generator": "sql_generator", "insight_writer": "insight_writer"},
     )
     builder.add_edge("insight_writer", END)
 

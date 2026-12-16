@@ -1,15 +1,17 @@
-"""四个 Agent 节点：SchemaCurator / SQLGenerator / Executor / InsightWriter。
+"""问数图节点：规划、口径确认、SQL 生成、安全执行、语义核验与结果解读。
 
 每个节点的职责边界（面试可讲的"单一职责"）：
 - SchemaCurator：只负责"该查什么"——检索表与口径，识别歧义。不碰 SQL。
 - SQLGenerator：只负责"怎么查"——生成/修正 SQL。不执行。
 - Executor：只负责"安全地查"——调 MCP 工具，处理审批与错误分类。
+- Verifier：根据实际执行的 SQL 和样例数据独立核验，必要时仲裁或要求重试。
 - InsightWriter：只负责"怎么说"——结果翻译成业务结论。
 
 节点间只通过 AgentState 通信，不直接互相调用 —— 每个节点可独立单测。
 """
 from __future__ import annotations
 
+import asyncio
 import datetime as _dt
 import json
 import time
@@ -34,7 +36,27 @@ from app.agents.query_planner import (
     city_order_count_question,
     plan_city_order_count,
 )
-from app.agents.state import AgentState, MetricDecision, MetricDefinition, MetricDraft
+from app.agents.state import (
+    AgentState,
+    MetricDecision,
+    MetricDefinition,
+    MetricDraft,
+)
+from app.agents.verifier import (
+    CLEAR_CROSS_CHECK,
+    MAX_CELL_CHARS,
+    MAX_CONTEXT_CHARS,
+    MAX_RETRIES,
+    distinct_candidate,
+    evaluate_cross_check,
+    fmt_rows_for_llm,
+    fmt_schema_context,
+    is_controlled_origin,
+    is_high_stakes_query,
+    question_with_clarification,
+    step_trace,
+    verifier_node,
+)
 from app.core.logging import get_logger
 from app.domain.sql_policy import INTENT_REFUSAL_TEXT, detect_forbidden_intent
 from app.infra.db import ro_pool
@@ -58,8 +80,22 @@ from app.tools.sql_execute import execute_sql
 
 log = get_logger(__name__)
 
-MAX_RETRIES = 3
 CITY_ORDER_COUNT_COMPILER_VERSION = "city-order-count:v5:utc"
+_step = step_trace
+_fmt_schema_context = fmt_schema_context
+_fmt_rows_for_llm = fmt_rows_for_llm
+__all__ = [
+    "MAX_CELL_CHARS",
+    "MAX_CONTEXT_CHARS",
+    "MAX_RETRIES",
+    "executor_node",
+    "insight_writer_node",
+    "is_high_stakes_query",
+    "metric_confirmation_node",
+    "schema_curator_node",
+    "sql_generator_node",
+    "verifier_node",
+]
 
 
 def _city_order_count_cache_key(
@@ -248,37 +284,6 @@ def _answerability_refusal(missing: list[str]) -> str:
     return "无法回答：现有数据表缺少回答该问题所需的字段或口径。"
 
 
-
-def _step(node: str, started: float, **detail: Any) -> dict[str, Any]:
-    latency_ms = int((time.perf_counter() - started) * 1000)
-    return {"node": node, "latency_ms": latency_ms, "detail": detail}
-
-
-def _fmt_schema_context(schema_context: dict[str, Any]) -> str:
-    """把 schema_context 序列化进提示词（LLM 需要的全部事实）。"""
-    lines = ["可用表："]
-    for t in schema_context.get("tables", []):
-        lines.append(f"  biz.{t['name']}({', '.join(t['columns'])})")
-    metrics = schema_context.get("metrics", [])
-    if metrics:
-        lines.append("\n指标口径（必须遵守，【】里是该口径的形态，按形态写 SQL）：")
-        for m in metrics:
-            lines.append(
-                f"  {m['metric_name']}【{m.get('usage_hint') or '整体类'}】: {m['definition']}"
-                f"\n    SQL提示: {m['sql_hint']}"
-            )
-    if definition := schema_context.get("session_metric"):
-        lines.append("\n已确认会话口径（计算定义以此为准）：")
-        lines.append(json.dumps(definition, ensure_ascii=False))
-    dimensions = schema_context.get("resolved_dimensions", [])
-    if dimensions:
-        lines.append("\n已检索的维度值与候选过滤字段：")
-        lines.extend(
-            f"  {match['value']} → biz.{match['table']}.{match['column']}" for match in dimensions
-        )
-    return "\n".join(lines)
-
-
 def _today_cn() -> str:
     """当前日期的中文可读形式（如 "2026-10-01 星期四"）——注入 LLM 推算相对时间。"""
     now = _dt.datetime.now()
@@ -402,13 +407,13 @@ async def schema_curator_node(state: AgentState) -> dict[str, Any]:
                     "question": rule["question"],
                     "options": options,
                 })
-                # 恢复执行时本节点从头重跑：clarified_answer 已注入，规则分支跳过，
-                # 进入下面的 LLM 分析（answerable/表路由仍需模型判断）。
+                # 规则澄清恢复后直接进入生成，生成与核验需要共享同一个时间锚点。
                 log.info("clarification.rule_answered",
                          extra={"context": {"term": term, "answer": str(answer)[:40]}})
                 await remember_preference(session_id, term, str(answer))
                 return {
                     "schema_context": schema_context,
+                    "data_as_of": await _data_as_of(),
                     "ambiguity": {
                         "term": term,
                         "options": options,
@@ -614,6 +619,27 @@ async def metric_confirmation_node(state: AgentState) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------- SQLGenerator
+async def _generate_primary(
+    messages: list[dict[str, str]], *, temperature: float | None = None,
+) -> dict[str, Any]:
+    try:
+        return await chat_json(messages, temperature=temperature)
+    except json.JSONDecodeError:
+        # 主路只对解析失败重试一次，不占用 SQL 执行错误的自愈次数。
+        return await chat_json(
+            messages + [{"role": "user", "content": "严格只输出一个 JSON 对象，不要任何其他文字"}],
+            temperature=temperature,
+        )
+
+
+async def _sample_candidate(messages: list[dict[str, str]]) -> str | None:
+    try:
+        return (await chat_json(messages, temperature=0.4)).get("sql")
+    except Exception:
+        # 候选仅用于交叉核验，生成失败时继续使用主路。
+        return None
+
+
 async def sql_generator_node(state: AgentState) -> dict[str, Any]:
     """生成 SQL；有 last_error 时进入自愈模式（错误回灌）。"""
     started = time.perf_counter()
@@ -635,11 +661,12 @@ async def sql_generator_node(state: AgentState) -> dict[str, Any]:
                 "sql_origin": origin,
                 "sql_cache_key": cache_key,
                 "sql_reasoning": f"按{filters}过滤并{aggregation}所有状态的订单数。",
+                **CLEAR_CROSS_CHECK,
                 "retry_count": 0,
                 "last_error": None,
                 "trace": [_step(
                     "sql_generator", started, retry=0, sql_origin=origin,
-                    metric_version=plan.metric_version,
+                    metric_version=plan.metric_version, high_stakes=False, dual_sample=False,
                 )],
             }
 
@@ -669,54 +696,72 @@ async def sql_generator_node(state: AgentState) -> dict[str, Any]:
     plan_hint = build_query_plan_hint(state["question"])
     if plan_hint:
         system_prompt += f"\n【组合查询规划（L4，按需遵守）】\n{plan_hint}\n"
+    question = question_with_clarification(state)
+    prompt = f"问题：{question}"
     if state.get("last_error"):
-        # 自愈模式：把执行错误回灌，让 LLM 修正
+        # 自愈必须保留原问题和澄清口径，便于按核验意见纠正语义。
         prompt = render(
             SQL_GENERATOR_FIX_TEMPLATE,
+            question=question,
             error=state["last_error"],
             sql=state.get("sql", ""),
         )
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": prompt},
-        ]
-    else:
-        question = state["question"]
-        if state.get("clarified_answer"):
-            question = f"{question}（用户已明确：{state['clarified_answer']}）"
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": f"问题：{question}"},
-        ]
-
-    try:
-        result = await chat_json(messages)
-    except json.JSONDecodeError:
-        # 真实模型偶发把 JSON 包在自然语言里或输出被截断（评测实测：
-        # "各城市的订单量排名" 23s 自愈失败于此）。立即原样重来一次，
-        # 追加硬约束——比走面向 SQL 错误的自愈回路更对症。
-        result = await chat_json(
-            messages + [{"role": "user", "content": "严格只输出一个 JSON 对象，不要任何其他文字"}]
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": prompt},
+    ]
+    high_stakes = is_high_stakes_query(state["question"], schema_context)
+    candidate_sql = None
+    if high_stakes:
+        result, candidate_sql = await asyncio.gather(
+            _generate_primary(messages, temperature=0.0), _sample_candidate(messages),
         )
+        candidate_sql = distinct_candidate(result.get("sql") or "", candidate_sql)
+    else:
+        result = await _generate_primary(messages)
     retry = state.get("retry_count", 0) + 1 if state.get("last_error") else 0
     return {
         "sql": result.get("sql", ""),
         "sql_origin": "free_sql",
         "sql_cache_key": None,
         "sql_reasoning": result.get("reasoning", ""),
+        **CLEAR_CROSS_CHECK,
+        "candidate_sql": candidate_sql,
         "retry_count": retry,
         "last_error": None,  # 清空错误，避免下一轮误入自愈模式
-        "trace": [_step("sql_generator", started, retry=retry)],
+        "trace": [_step(
+            "sql_generator", started, retry=retry, sql_origin="free_sql",
+            high_stakes=high_stakes, dual_sample=candidate_sql is not None,
+        )],
     }
 
 
 # ---------------------------------------------------------------- Executor
+async def _execute_candidate_safe(candidate_sql: str) -> dict[str, Any] | None:
+    """候选 SQL 独立受控执行：永不继承人工审批，异常时优雅降级。"""
+    try:
+        return await execute_sql(candidate_sql, approved=False)
+    except Exception:
+        return None
+
+
 async def executor_node(state: AgentState) -> dict[str, Any]:
-    """调 MCP sql_execute；高危 SQL interrupt 转人工审批。"""
+    """调 MCP sql_execute；高危 SQL interrupt 转人工审批，双路 SQL 并发安全执行。"""
     started = time.perf_counter()
     sql = state.get("sql") or ""
     cache_key, origin = state.get("sql_cache_key"), state.get("sql_origin")
-    result = await execute_sql(sql)
+    candidate_sql = (
+        distinct_candidate(sql, state.get("candidate_sql"))
+        if origin == "free_sql"
+        else None
+    )
+    candidate_exec: dict[str, Any] | None = None
+    if candidate_sql is not None:
+        result, candidate_exec = await asyncio.gather(
+            execute_sql(sql), _execute_candidate_safe(candidate_sql),
+        )
+    else:
+        result = await execute_sql(sql)
 
     if result.get("error_type") == "approval_required":
         decision = interrupt({
@@ -731,7 +776,7 @@ async def executor_node(state: AgentState) -> dict[str, Any]:
             return {
                 "status": "failed",
                 "error": "用户拒绝了该查询",
-                "trace": [_step("executor", started, approval="rejected")],
+                "trace": [_step("executor", started, approval="rejected", cross_check=None)],
             }
 
     if not result.get("ok"):
@@ -741,14 +786,16 @@ async def executor_node(state: AgentState) -> dict[str, Any]:
             return {
                 "status": "failed",
                 "error": "暂时无法查询该城市的订单量，请稍后重试。",
-                "trace": [_step("executor", started, error=result.get("error_type"))],
+                "trace": [_step(
+                    "executor", started, error=result.get("error_type"), cross_check=None,
+                )],
             }
         retry_count = state.get("retry_count", 0)
         if retry_count >= MAX_RETRIES:
             return {
                 "status": "failed",
                 "error": f"查询失败（已重试 {retry_count} 次）：{result.get('error')}",
-                "trace": [_step("executor", started, retries_exhausted=True)],
+                "trace": [_step("executor", started, retries_exhausted=True, cross_check=None)],
             }
         # 错误回灌给 SQLGenerator 自愈。error_msg 一并进 trace：DC-7 要按
         # 错误类型统计自愈分布，而 "db" 太粗——列不存在/语法错/权限错都是 db，
@@ -756,7 +803,7 @@ async def executor_node(state: AgentState) -> dict[str, Any]:
         return {
             "last_error": result.get("error", "未知错误"),
             "trace": [_step(
-                "executor", started,
+                "executor", started, cross_check=None,
                 error=result.get("error_type"),
                 error_msg=str(result.get("error", ""))[:200],
             )],
@@ -765,40 +812,29 @@ async def executor_node(state: AgentState) -> dict[str, Any]:
     if cache_key is not None and origin == "controlled_compiler":
         await _cache_compiled_city_order_count(state, cache_key, sql)
 
+    cross_check, candidate_result = evaluate_cross_check(
+        origin, result, candidate_sql, candidate_exec,
+    )
     return {
         "sql_result": result,
+        "candidate_result": candidate_result,
+        "cross_check": cross_check,
         "last_error": None,
         "status": "running",
-        "trace": [_step("executor", started, row_count=result.get("row_count"))],
+        "trace": [_step(
+            "executor", started, row_count=result.get("row_count"), cross_check=cross_check,
+        )],
     }
 
 
 # ---------------------------------------------------------------- InsightWriter
-# token 预算（README §8 承诺的实现）：单请求最多喂 10 行；单格超 200 字符
-# 截断；整段上下文超 4000 字符再截断——超限时 log.warning 告警。
-# 防的是"单行 944KB 的 array_agg 把 prompt 撑爆"这类真实事故。
-MAX_CELL_CHARS = 200
-MAX_CONTEXT_CHARS = 4000
-
-
-def _fmt_rows_for_llm(columns: list[str] | None, rows: list) -> str:
-    """把查询结果格式化成给 LLM 的上下文（带 token 预算截断与告警）。"""
-    clipped = [[str(c)[:MAX_CELL_CHARS] for c in row] for row in rows]
-    text = f"列: {columns}\n数据（前{len(clipped)}行）: {clipped}"
-    if len(text) > MAX_CONTEXT_CHARS:
-        text = text[:MAX_CONTEXT_CHARS] + "…[超token预算已截断]"
-        log.warning("insight.token_budget_exceeded", extra={"context": {"rows": len(clipped)}})
-    elif any(len(str(c)) > MAX_CELL_CHARS for row in rows for c in row):
-        log.warning("insight.cell_truncated", extra={"context": {"limit": MAX_CELL_CHARS}})
-    return text
-
 async def insight_writer_node(state: AgentState) -> dict[str, Any]:
     """把查询结果写成业务结论。"""
     started = time.perf_counter()
     result = state.get("sql_result") or {}
     rows = result.get("rows", [])
     plan = None
-    if result.get("ok") and state.get("sql_origin") in ("controlled_compiler", "controlled_cache"):
+    if result.get("ok") and is_controlled_origin(state.get("sql_origin")):
         plan = plan_city_order_count(
             state["question"], state["schema_context"], state.get("data_as_of"),
         )

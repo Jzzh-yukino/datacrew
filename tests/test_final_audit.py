@@ -78,8 +78,10 @@ class TestFreshTurnFields:
     def test_reset_values_are_fresh(self) -> None:
         assert _FRESH_TURN_FIELDS["status"] == "running"
         assert _FRESH_TURN_FIELDS["retry_count"] == 0
+        assert _FRESH_TURN_FIELDS["verifier_retries"] == 0
         assert all(
-            v is None for k, v in _FRESH_TURN_FIELDS.items() if k not in {"status", "retry_count"}
+            v is None for k, v in _FRESH_TURN_FIELDS.items()
+            if k not in {"status", "retry_count", "verifier_retries"}
         )
 
 

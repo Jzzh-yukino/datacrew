@@ -43,6 +43,7 @@ class ChatFn(Protocol):
         *,
         json_mode: bool = False,
         tier: Literal["main", "small"] = "main",
+        temperature: float | None = None,
         with_schema_retrieval: bool = False,
         tool_results: list[ToolResult] | None = None,
     ) -> str: ...
@@ -68,13 +69,15 @@ async def _recorded_completion(
     *,
     json_mode: bool,
     tier: Literal["main", "small"],
+    temperature: float | None = None,
     tools: list[ChatCompletionToolParam] | None = None,
     tool_choice: Literal["none"] | None = None,
 ) -> LLMResponse:
     from app.infra.llm import get_llm
 
     resp = await get_llm().chat(
-        messages, json_mode=json_mode, tier=tier, tools=tools, tool_choice=tool_choice
+        messages, json_mode=json_mode, tier=tier, temperature=temperature,
+        tools=tools, tool_choice=tool_choice,
     )
     # 观测旁路：记 Langfuse trace（未配置 key 时自动降级，不影响主链路）
     from app.infra.observability import record_generation
@@ -97,11 +100,15 @@ async def _real_chat(
     *,
     json_mode: bool = False,
     tier: Literal["main", "small"] = "main",
+    temperature: float | None = None,
     with_schema_retrieval: bool = False,
     tool_results: list[ToolResult] | None = None,
 ) -> str:
     if not with_schema_retrieval:
-        return (await _recorded_completion(messages, json_mode=json_mode, tier=tier)).content
+        response = await _recorded_completion(
+            messages, json_mode=json_mode, tier=tier, temperature=temperature,
+        )
+        return response.content
 
     from app.tools.mcp_server import mcp
 
@@ -119,7 +126,9 @@ async def _real_chat(
     ]
     history = messages
     for _ in range(MAX_SCHEMA_RETRIEVAL_ROUNDS):
-        response = await _recorded_completion(history, json_mode=json_mode, tier=tier, tools=tools)
+        response = await _recorded_completion(
+            history, json_mode=json_mode, tier=tier, temperature=temperature, tools=tools,
+        )
         if not response.message.tool_calls:
             return response.content
 
@@ -135,7 +144,8 @@ async def _real_chat(
             history.append({"role": "tool", "tool_call_id": call.id, "content": content})
 
     response = await _recorded_completion(
-        history, json_mode=json_mode, tier=tier, tools=tools, tool_choice="none"
+        history, json_mode=json_mode, tier=tier, temperature=temperature,
+        tools=tools, tool_choice="none",
     )
     return response.content
 
@@ -145,11 +155,12 @@ async def _mock_chat_async(
     *,
     json_mode: bool = False,
     tier: Literal["main", "small"] = "main",
+    temperature: float | None = None,
     with_schema_retrieval: bool = False,
     tool_results: list[ToolResult] | None = None,
 ) -> str:
     # tier 对 mock 无意义（本地规则不花钱），签名保持一致让节点代码两种模式零差异
-    return mock_chat(messages, json_mode=json_mode, tier=tier)
+    return mock_chat(messages, json_mode=json_mode, tier=tier, temperature=temperature)
 
 
 def get_chat_fn() -> ChatFn:
@@ -164,6 +175,7 @@ async def chat_json(
     messages: list[dict[str, str]],
     *,
     tier: Literal["main", "small"] = "main",
+    temperature: float | None = None,
     with_schema_retrieval: bool = False,
     tool_results: list[ToolResult] | None = None,
 ) -> dict[str, Any]:
@@ -173,11 +185,13 @@ async def chat_json(
     轻任务（歧义检测、意图分类）走 small，重任务（SQL 生成、结论解读）走 main。
     """
     chat_fn = get_chat_fn()
-    text = await chat_fn(
-        messages,
-        json_mode=True,
-        tier=tier,
-        with_schema_retrieval=with_schema_retrieval,
-        tool_results=tool_results,
-    )
+    kwargs: dict[str, Any] = {
+        "json_mode": True,
+        "tier": tier,
+        "with_schema_retrieval": with_schema_retrieval,
+        "tool_results": tool_results,
+    }
+    if temperature is not None:
+        kwargs["temperature"] = temperature
+    text = await chat_fn(messages, **kwargs)
     return _parse_json(text)

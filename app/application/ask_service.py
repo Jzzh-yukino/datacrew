@@ -169,6 +169,7 @@ def _terminal_event(state: StateSnapshot) -> dict[str, Any]:
         "chart_url": (values.get("insight") or {}).get("chart_url"),
         "retry_count": values.get("retry_count", 0),
         "refusal": values.get("refusal"),
+        "verification": values.get("verification"),
     }
 
 
@@ -221,7 +222,12 @@ _FRESH_TURN_FIELDS: dict[str, Any] = {
     "sql_origin": None,
     "sql_cache_key": None,
     "sql_reasoning": None,
+    "candidate_sql": None,
     "sql_result": None,
+    "candidate_result": None,
+    "cross_check": None,
+    "verifier_retries": 0,
+    "verification": None,
     "last_error": None,
     "retry_count": 0,
     "approval": None,

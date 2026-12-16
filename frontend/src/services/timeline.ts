@@ -10,6 +10,7 @@ export const NODE_LABELS: Record<string, string> = {
   schema_curator: '查找相关数据',
   sql_generator: '整理查询方式',
   executor: '读取数据',
+  verifier: '核验查询语义',
   insight_writer: '整理结论',
   clarification: '确认统计口径',
   approval: '确认查询范围',
@@ -21,6 +22,7 @@ export const NODE_TONES: Record<string, string> = {
   schema_curator: 'cyan',
   sql_generator: 'accent',
   executor: 'ok',
+  verifier: 'ok',
   insight_writer: 'accent-2',
   clarification: 'warn',
   approval: 'warn',
@@ -57,6 +59,16 @@ export const DETAIL_LABELS: Record<string, string> = {
   error: '异常信息',
   row_count: '数据条数',
   chart: '图表',
+  confidence: '可信度',
+  consistency: '一致性',
+  verdict: '核验结论',
+  cross_check: '交叉验证',
+  reason: '原因',
+  sql_origin: 'SQL 来源',
+  high_stakes: '高风险查询',
+  dual_sample: '双路采样',
+  metric_version: '口径版本',
+  sql_cache_hit: 'SQL 缓存命中',
 }
 
 /** detail 扁平化为可渲染的 [k, v] 对：只保留标量，嵌套对象/数组截断成 JSON 摘要。 */

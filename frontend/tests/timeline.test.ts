@@ -34,6 +34,30 @@ describe('flattenDetail', () => {
     ])
   })
 
+  it('核验相关 detail 键翻译成中文标签', () => {
+    expect(
+      flattenDetail({
+        confidence: 'high',
+        consistency: 'agreed',
+        verdict: 'passed',
+        cross_check: 'agreed',
+        reason: '双路结果一致',
+        sql_origin: 'free_sql',
+        high_stakes: true,
+        dual_sample: true,
+      }),
+    ).toEqual([
+      ['可信度', 'high'],
+      ['一致性', 'agreed'],
+      ['核验结论', 'passed'],
+      ['交叉验证', 'agreed'],
+      ['原因', '双路结果一致'],
+      ['SQL 来源', 'free_sql'],
+      ['高风险查询', 'true'],
+      ['双路采样', 'true'],
+    ])
+  })
+
   it('空/缺失 detail 返回空数组', () => {
     expect(flattenDetail(undefined)).toEqual([])
     expect(flattenDetail({})).toEqual([])
@@ -57,6 +81,24 @@ describe('buildTimelineRows', () => {
     const rows = buildTimelineRows([{ node: 'brand_new_node' }])
     expect(rows[0].label).toBe('brand_new_node')
     expect(rows[0].tone).toBe('accent')
+  })
+
+  it('verifier 节点渲染中文名、ok 色调与核验详情 chip', () => {
+    const rows = buildTimelineRows([
+      {
+        node: 'verifier',
+        latency_ms: 180,
+        detail: { confidence: 'high', consistency: 'agreed', verdict: 'passed' },
+      },
+    ])
+    expect(rows).toHaveLength(1)
+    expect(rows[0].label).toBe('核验查询语义')
+    expect(rows[0].tone).toBe('ok')
+    expect(rows[0].detail).toEqual([
+      ['可信度', 'high'],
+      ['一致性', 'agreed'],
+      ['核验结论', 'passed'],
+    ])
   })
 
   it('totalLatency 汇总有延迟字段的行，全无则 undefined', () => {

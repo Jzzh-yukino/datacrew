@@ -120,9 +120,12 @@ class TestHappyPath:
         )
         assert final["status"] == "done"
         assert await _pending_interrupt(graph, config) is None
-        # trace 记录四个节点全部执行
+        # 自由 SQL 执行成功后，先核验再解读。
         nodes = [s["node"] for s in final["trace"]]
-        assert nodes == ["schema_curator", "sql_generator", "executor", "insight_writer"]
+        assert nodes == [
+            "schema_curator", "sql_generator", "executor", "verifier", "insight_writer",
+        ]
+        assert final["verification"]["verdict"] == "passed"
 
 
 class TestGuardBlocksThroughStateMachine:

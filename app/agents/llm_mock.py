@@ -17,6 +17,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from app.agents.prompts import SQL_ARBITRATOR_SYSTEM, SQL_VERIFIER_SYSTEM
+
 NL = chr(10)
 
 
@@ -33,6 +35,18 @@ def mock_chat(messages: list[dict[str, str]], **_: Any) -> str:
     system = next((m["content"] for m in messages if m["role"] == "system"), "")
     user = next((m["content"] for m in messages if m["role"] == "user"), "")
 
+    if system == SQL_VERIFIER_SYSTEM:
+        return json.dumps({
+            "matched": True,
+            "sql_explanation": "模拟核验通过，查询结果按所选字段和筛选条件返回。",
+            "mismatch_reason": None,
+        }, ensure_ascii=False)
+    if system == SQL_ARBITRATOR_SYSTEM:
+        return json.dumps({
+            "selected": "primary",
+            "sql_explanation": "模拟仲裁采用主查询的统计口径。",
+            "reason": "模拟模式固定选择主查询。",
+        }, ensure_ascii=False)
     if "数据规划专家" in system:
         return _curator(_extract_question(user))
     if "PostgreSQL 专家" in system:
@@ -139,7 +153,7 @@ def _match_intent(question: str, table: list[tuple[tuple[str, ...], str]]) -> st
     return None
 
 
-# 自愈模式的英文标记（自愈模板只含错误信息+失败 SQL，没有中文原问题）
+# 自愈模式的英文标记，匹配失败 SQL 中的幻觉列。
 _HALLUCINATION_SQL_MARKERS = (
     " color", " age", " phone", " stock", "tracking_no", " rating",
     "coupon", "ticket", "return_reason", "supplier",

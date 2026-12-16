@@ -6,9 +6,13 @@ import RowTable from './RowTable.vue'
 import MarkdownBlock from './MarkdownBlock.vue'
 import type { ResultEvent } from '@/types/events'
 import type { Credential } from '@/services/api'
+import { buildVerificationView } from '@/services/verification'
 
 const props = defineProps<{ result: ResultEvent; apiKey: Credential }>()
 const active = ref('conclusion')
+const verification = computed(() =>
+  props.result.refusal ? null : buildVerificationView(props.result.verification),
+)
 
 watch(() => props.result, () => {
   active.value = 'conclusion'
@@ -38,8 +42,16 @@ async function copySql() {
 <template>
   <div class="result rise">
     <div class="result-head">
-      <Badge v-if="result.refusal" tone="warn">未执行查询</Badge>
-      <Badge v-else tone="ok">✓ 查询完成</Badge>
+      <div class="result-badges">
+        <Badge v-if="result.refusal" tone="warn">未执行查询</Badge>
+        <Badge v-else tone="ok">✓ 查询完成</Badge>
+        <Badge
+          v-if="verification"
+          :tone="verification.badgeTone"
+          class="verification-badge"
+          :title="verification.consistencyLabel"
+        >{{ verification.badgeLabel }}</Badge>
+      </div>
       <div class="stats">
         <span v-if="result.row_count != null" class="stat"><b>{{ result.row_count }}</b> 条数据</span>
         <span v-if="result.row_limit_reached" class="stat warn">已达到展示上限</span>
@@ -59,6 +71,10 @@ async function copySql() {
       </div>
 
       <div v-if="active === 'conclusion'" class="tab-pane">
+        <div v-if="verification?.warning" class="verification-warning" role="alert">
+          <strong class="verification-warning-title">核验提醒</strong>
+          <p class="verification-warning-text">{{ verification.warning }}</p>
+        </div>
         <MarkdownBlock :content="result.summary" />
       </div>
 
@@ -68,6 +84,15 @@ async function copySql() {
           <button type="button" class="btn btn-ghost btn-sm" @click="copySql">{{ copied ? '已复制 ✓' : '复制' }}</button>
         </div>
         <pre>{{ result.sql }}</pre>
+      </div>
+
+      <div
+        v-if="verification?.sqlExplanation && (active === 'conclusion' || active === 'sql')"
+        class="verification-note"
+        :class="{ 'verification-note-sql': active === 'sql' }"
+      >
+        <span class="verification-note-label">核验口径</span>
+        <p class="verification-note-text">{{ verification.sqlExplanation }}</p>
       </div>
 
       <div v-if="active === 'data'" class="tab-pane">
@@ -86,6 +111,27 @@ async function copySql() {
 .result-head, .stats, .pane-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
 .result-head, .pane-head { justify-content: space-between; }
 .result-head { margin-bottom: 10px; }
+.result-badges { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.verification-warning {
+  margin-bottom: 14px; padding: 10px 14px;
+  background: var(--warn-soft); border: 1px solid var(--warn-border);
+  border-left: 3px solid var(--warn); border-radius: var(--radius-m);
+  color: var(--warn); font-size: var(--text-sm); line-height: 1.55;
+}
+.verification-warning-title { display: block; font-weight: 600; margin-bottom: 2px; }
+.verification-warning-text { margin: 0; color: var(--text); }
+.verification-note {
+  display: flex; align-items: baseline; gap: 10px;
+  margin: 0 20px 18px; padding: 10px 14px;
+  background: var(--panel-2); border: 1px solid var(--border);
+  border-radius: var(--radius-m); font-size: var(--text-sm); line-height: 1.6;
+}
+.verification-note-label {
+  flex: none; font-weight: 600; color: var(--text-dim);
+  padding: 1px 8px; border-radius: var(--radius-s);
+  background: var(--card); border: 1px solid var(--border);
+}
+.verification-note-text { margin: 0; color: var(--text-dim); overflow-wrap: anywhere; }
 .stat, .pane-head { font-size: var(--text-sm); color: var(--text-dim); font-variant-numeric: tabular-nums; }
 .stat b { color: var(--text); font-weight: 600; }
 .stat.warn, .stat.warn b { color: var(--warn); }

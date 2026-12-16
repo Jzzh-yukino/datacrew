@@ -51,6 +51,14 @@ export interface MetricConfirmationEvent extends PendingCard {
   draft: MetricDraft
 }
 
+export interface VerificationInfo {
+  confidence: 'high' | 'medium' | 'low'
+  consistency: 'agreed' | 'arbitrated' | 'single' | 'deterministic' | 'divergent'
+  sql_explanation?: string | null
+  verdict: 'passed' | 'arbitrated' | 'degraded' | 'skipped'
+  warning?: string | null
+}
+
 export interface ResultEvent {
   event: 'result'
   summary: string
@@ -63,6 +71,7 @@ export interface ResultEvent {
   refusal?: string | null
   analysis_id?: string | null
   row_limit_reached?: boolean
+  verification?: VerificationInfo | null
 }
 
 export interface ErrorEvent {

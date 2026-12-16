@@ -150,6 +150,98 @@ describe('ResultCard', () => {
     await tabs[1].trigger('click') // 查询明细
     expect(w.find('pre').text()).toContain('SELECT')
   })
+
+  it('high + agreed 渲染双路核验一致徽标与口径核验说明', async () => {
+    const w = mountCard({
+      verification: {
+        confidence: 'high',
+        consistency: 'agreed',
+        verdict: 'passed',
+        sql_explanation: '按渠道汇总实付金额',
+      },
+    })
+    const badge = w.find('.verification-badge')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toBe('双路核验一致')
+    expect(badge.classes()).toContain('ok')
+    expect(w.find('.verification-note').text()).toContain('核验口径')
+    expect(w.find('.verification-note').text()).toContain('按渠道汇总实付金额')
+    expect(w.find('.verification-warning').exists()).toBe(false)
+
+    // 切换到查询明细也保留口径核验说明
+    const sqlTab = w.findAll('.tab').find((t) => t.text() === '查询明细')!
+    await sqlTab.trigger('click')
+    expect(w.find('.verification-note-sql').text()).toContain('按渠道汇总实付金额')
+  })
+
+  it('high + deterministic 渲染确定性口径徽标', () => {
+    const w = mountCard({
+      verification: {
+        confidence: 'high',
+        consistency: 'deterministic',
+        verdict: 'skipped',
+        sql_explanation: '匹配已确认指标口径：实付销售额',
+      },
+    })
+    const badge = w.find('.verification-badge')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toBe('确定性口径')
+    expect(badge.classes()).toContain('ok')
+  })
+
+  it('medium + arbitrated 渲染已仲裁核验徽标', () => {
+    const w = mountCard({
+      verification: {
+        confidence: 'medium',
+        consistency: 'arbitrated',
+        verdict: 'arbitrated',
+        sql_explanation: '仲裁后保留剔除退款订单的口径',
+      },
+    })
+    const badge = w.find('.verification-badge')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toBe('已仲裁核验')
+    expect(badge.classes()).toContain('accent')
+  })
+
+  it('low + degraded + warning 渲染需人工复核徽标与警告提醒条', () => {
+    const w = mountCard({
+      verification: {
+        confidence: 'low',
+        consistency: 'divergent',
+        verdict: 'degraded',
+        sql_explanation: '统计近 7 天订单实付总额',
+        warning: '双路交叉验证存在差异，建议核对时间窗口与过滤条件。',
+      },
+    })
+    const badge = w.find('.verification-badge')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toBe('需人工复核')
+    expect(badge.classes()).toContain('warn')
+    const warning = w.find('.verification-warning')
+    expect(warning.exists()).toBe(true)
+    expect(warning.attributes('role')).toBe('alert')
+    expect(warning.text()).toContain('双路交叉验证存在差异，建议核对时间窗口与过滤条件。')
+  })
+
+  it('无 verification 字段的旧结果与拒答结果保持原样，不渲染核验徽标或提醒', () => {
+    const legacy = mountCard()
+    expect(legacy.find('.verification-badge').exists()).toBe(false)
+    expect(legacy.find('.verification-note').exists()).toBe(false)
+    expect(legacy.find('.verification-warning').exists()).toBe(false)
+
+    const refused = mountCard({
+      refusal: '超出权限范围',
+      verification: {
+        confidence: 'low',
+        consistency: 'divergent',
+        verdict: 'degraded',
+        warning: '不应显示在拒答上',
+      },
+    })
+    expect(refused.find('.verification-badge').exists()).toBe(false)
+    expect(refused.find('.verification-warning').exists()).toBe(false)
+  })
 })
 
 describe('AskForm', () => {
